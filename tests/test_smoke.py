@@ -1,14 +1,17 @@
 from dataclasses import replace
+from io import BytesIO
+import json
 from pathlib import Path
 import random
+import tarfile
 
-from PIL import Image
+from PIL import Image, PngImagePlugin
 import pytest
 from safetensors.torch import load_file
 import torch
 
 from sakura_hdm.config import TrainConfig, load_train_config
-from sakura_hdm.data import make_cropped_pos, pack_sequences, pad_sequences, shifted_square_crop
+from sakura_hdm.data import make_cropped_pos, pack_sequences, pad_sequences, read_rows, shifted_square_crop
 from sakura_hdm.text_encoder import FrozenQwenTextEncoder
 from sakura_hdm.optim import HybridCMuon
 from sakura_hdm.xut_flat import (FlatXUDiT, expand_modulations, gated_residual, powlu_mul,
@@ -55,6 +58,39 @@ def test_compact_crop_and_token_order() -> None:
     torch.testing.assert_close(p, q)
     ids, lengths = pack_sequences([(17, 29), (7,), (6, 8, 12)])
     assert ids.tolist() == [17, 29, 7, 6, 8, 12] and lengths == (2, 1, 3)
+
+
+def test_read_rows_skips_bad_png_exif(tmp_path: Path) -> None:
+    pytest.importorskip('sakuramoon.data.pipeline')
+    pytest.importorskip('webdataset')
+
+    class TokenizerStub:
+        pad_token_id: int | None = 0
+        eos_token_id: int | None = None
+        bos_token_id: int | None = None
+
+        def encode(self, text: str, *, add_special_tokens: bool) -> list[int]:
+            return [1] if text else []
+
+    path = tmp_path / 'siblings.tar'
+    bad_exif = PngImagePlugin.PngInfo()
+    bad_exif.add_text('Raw profile type exif', '\nexif\n  3\n00zz00\n')
+    with tarfile.open(path, 'w') as shard:
+        for i, red in enumerate((12, 34, 56), start=1):
+            png = BytesIO()
+            Image.new('RGB', (256, 256), (red, 0, 0)).save(png, 'PNG', pnginfo=bad_exif if i == 2 else None)
+            if i == 2:
+                with Image.open(BytesIO(png.getvalue())) as bad, pytest.raises(ValueError, match='non-hexadecimal'):
+                    bad.getexif()
+            metadata = {'schema_version': 1, 'id': i, 'source': {'dataset': 'test'}, 'image': {},
+                        'tags': {'general': [], 'character': [], 'artist': [], 'copyright': []}, 'captions': {}}
+            for suffix, payload in [('png', png.getvalue()), ('json', json.dumps(metadata).encode())]:
+                member = tarfile.TarInfo(f'{i}.{suffix}')
+                member.size = len(payload)
+                shard.addfile(member, BytesIO(payload))
+
+    rows = list(read_rows(path, path.name, 0, load_train_config(CONFIG), TokenizerStub()))
+    assert [row.pixels[0, 0, 0].item() for row in rows] == [12, 56]
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason='Packed Qwen requires CUDA/HIP')

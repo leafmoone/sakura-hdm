@@ -6,7 +6,10 @@ import io
 import json
 from pathlib import Path
 import random
+import struct
+import tarfile
 from typing import TYPE_CHECKING, Protocol, TypeVar
+import zlib
 
 import numpy as np
 from PIL import Image
@@ -148,10 +151,10 @@ def read_rows(path: Path, shard_name: str, cycle: int, config: TrainConfig, toke
     import webdataset
     from sakuramoon.config.schema import DataTransparentBackgroundConfig
     from sakuramoon.data import caption
-    from sakuramoon.data.image_ops import ImageMetadataError, normalize_image
+    from sakuramoon.data.image_ops import ImageMetadataError, ImageRejected, normalize_image
     from sakuramoon.data.metadata import MetadataFieldMapping, parse_shard_metadata
-    from sakuramoon.data.pipeline import (PipelineSampleRejected, _MAX_DECODE_DIMENSION, _MAX_DECODE_PIXELS,
-                                          _image_bytes, _probe_image_dimensions, rng_identity)
+    from sakuramoon.data.pipeline import (PipelineSampleError, PipelineSampleRejected, _MAX_DECODE_DIMENSION,
+                                          _MAX_DECODE_PIXELS, _image_bytes, _probe_image_dimensions, rng_identity)
     from sakuramoon.data.production import adapt_modelscope_metadata, parse_modelscope_caption_fields
     from sakuramoon.data.transparent_white import apply_transparent_white
 
@@ -163,19 +166,29 @@ def read_rows(path: Path, shard_name: str, cycle: int, config: TrainConfig, toke
                                                         caption.NlDropoutProbabilities(**asdict(dropout.nl)))
     alpha = DataTransparentBackgroundConfig(**asdict(config.data.transparent_background))
     field_map = MetadataFieldMapping(id_field='id')
-    rows = webdataset.WebDataset([str(path)], shardshuffle=False, nodesplitter=None, workersplitter=None)
+    edge = config.data.resolution[0]
+    padding_id(tokenizer)
+
+    def handle_archive_error(error: Exception) -> bool:
+        if isinstance(error, (tarfile.TarError, EOFError, OSError)):
+            return webdataset.warn_and_continue(error)
+        raise error
+
+    rows = webdataset.WebDataset([str(path)], shardshuffle=False, nodesplitter=None, workersplitter=None,
+                                 handler=handle_archive_error, empty_check=False)
     for raw in rows:
         if 'json' not in raw:
             continue
         try:
             metadata = json.loads(raw['json'])
+            if not isinstance(metadata, dict):
+                continue
             sample = parse_shard_metadata(adapt_modelscope_metadata(metadata), fields=field_map,
                                           sample_key=f'{shard_name}\0{raw["__key__"]}')
             rng = rng_identity(base_seed=config.runtime.seed, stage='train256', cycle_index=cycle, sample_id=sample.id)
             fields = parse_modelscope_caption_fields(metadata)
             payload = _image_bytes(raw)
             width, height = _probe_image_dimensions(payload)
-            edge = config.data.resolution[0]
             if (width * height > _MAX_DECODE_PIXELS or max(width, height) > _MAX_DECODE_DIMENSION
                     or (config.data.no_upscale and min(width, height) < edge)):
                 continue
@@ -195,7 +208,10 @@ def read_rows(path: Path, shard_name: str, cycle: int, config: TrainConfig, toke
                 pixels, pos, aspect = shifted_square_crop(image, source_size, edge, config.data.crop_alignment, rng.crop_seed)
             plan = caption.build_caption_plan(fields, probabilities, condition_mode='artist_or_character', seed=rng.caption_seed)
             prompt, ids = render_prompt(plan, tokenizer, config.model.qwen.max_tokens)
-        except (PipelineSampleRejected, ImageMetadataError, OSError, SyntaxError, Image.DecompressionBombError, json.JSONDecodeError):
+        except (PipelineSampleRejected, PipelineSampleError, ImageMetadataError, ImageRejected,
+                OSError, SyntaxError, ValueError, TypeError, MemoryError, UnicodeDecodeError,
+                Image.DecompressionBombError, json.JSONDecodeError, struct.error, zlib.error):
+            # A malformed member must not stop the worker or discard its valid siblings.
             continue
         yield PreparedRow(pixels, pos, aspect, prompt, ids)
 
