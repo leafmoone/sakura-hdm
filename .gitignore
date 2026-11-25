@@ -1,0 +1,23 @@
+# Credentials and machine-local configuration
+.env
+.env.*
+!.env.example
+proxy.env
+proxy.env.*
+*.pem
+*.key
+
+# Runtime outputs, models, caches, and local memory
+/tmp/
+/runs/
+/checkpoints/
+/outputs/
+/wandb/
+/data/
+/models/
+.venv/
+__pycache__/
+.pytest_cache/
+*.egg-info/
+core.*
+MEMORY.md

@@ -1,0 +1,26 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "sakura-hdm"
+version = "0.1.0"
+description = "Standalone PyTorch DDP training stack for 256px Mage-Flow-VAE + FlatXUDiT-1280 + Qwen3.5-2B"
+readme = "README.md"
+requires-python = ">=3.11"
+dependencies = [
+  "accelerate>=1.0",
+  "pillow>=10.0",
+  "pyyaml>=6.0",
+  "safetensors>=0.4",
+  "swanlab>=0.10.6",
+  "torch>=2.5",
+  "transformers>=4.48",
+  "webdataset>=0.2",
+]
+
+[tool.setuptools.packages.find]
+include = ["sakura_hdm*"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]

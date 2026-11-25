@@ -1,0 +1,1 @@
+"""Standalone Mage/XUT training."""
