@@ -51,13 +51,44 @@ grids. It verifies remote file sizes before tracking an upload or pruning an
 older checkpoint. By default it polls every 15 seconds, keeps the same number of
 checkpoints as training, and uploads changed metrics at most every five minutes
 unless an artifact is newly verified. `latest.json` under the run prefix lists the
-latest verified checkpoint and available previews.
+latest verified checkpoint and available previews. The publisher also snapshots
+the SDS queue and ACK journal, the training log, and SwanLab artifacts; empty
+ACK journals are omitted. Socket, lock, PID and credential files are excluded.
 
 Keep `tmp/ms-publish-state` across restarts. The upload tracker lives there, and an
 exclusive lock prevents two publishers from managing the same state directory.
 Use a separate `--state-dir` for each destination. The state directory and training
 output must share a filesystem so the publisher can pin the one artifact it is
 uploading without copying gigabytes of weights.
+
+## Redeploy on another DCU host
+
+Use a DTK 26.04 / Python 3.11 image with the matching system PyTorch installed.
+The environment archive restores project packages and compiled extensions, not
+system Python, drivers, or the image's system PyTorch. Clone this repository at
+`/workspace/sakura-hdm`, install `modelscope-hub>=0.7.1` in the Python used to run
+the restore, and inject a ModelScope token with private-repo access through the
+environment. Do not reuse a running training workspace as the restore target.
+
+```bash
+python -u scripts/redeploy.py \
+  --workspace-root /workspace \
+  --repo-id leafmoone/sakuram-hdm \
+  --repo-prefix mage-xut-1280-256
+```
+
+The script verifies the bootstrap manifest and SHA-256 hashes, restores the base
+models, SDS inventory, dependency sources, Python environment and kernel caches,
+and downloads the pinned public Qwen snapshot separately. It restores the
+latest verified checkpoint and the available preview, metrics, training log,
+SwanLab and SDS queue state, then prints the three launch commands. Start SDS
+first and wait for readiness before starting the trainer. Supply the SDS read
+token and publisher write token separately. TAR payloads and in-memory worker
+buffers are not backed up; the SDS cache warms again on the replacement host.
+
+Use `--skip-env` if you have already provisioned a compatible `.venv`, or
+`--skip-kernel-cache` to regenerate caches on the new machine. For an existing
+unverified Qwen directory, move it aside before restoring the pinned version.
 
 ## Tests
 

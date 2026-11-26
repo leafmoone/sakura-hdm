@@ -2,6 +2,7 @@ from collections.abc import Callable
 from dataclasses import dataclass, replace
 from functools import partial
 from io import BytesIO
+import hashlib
 import json
 from pathlib import Path
 import random
@@ -22,6 +23,7 @@ from sakura_hdm.text_encoder import FrozenQwenTextEncoder
 from sakura_hdm.optim import HybridCMuon
 from sakura_hdm.xut_flat import (FlatXUDiT, expand_modulations, gated_residual, powlu_mul,
                                  transfer_tensor, transfer_widened_weights)
+from scripts import redeploy
 from scripts.ms_publish import Options, PrivateRepoRequired, PublishError, Publisher, ensure_repo, locked
 from scripts.train import TrainerState, Trainable, prune_checkpoints, read_trainer_state, write_checkpoint
 
@@ -95,7 +97,9 @@ class FakePublishHub:
     def list_repo_files(self, repo_id: str, repo_type: str, *, recursive: bool) -> list[FakeRemoteFile]:
         assert recursive
         self.listings += 1
-        return [FakeRemoteFile(path, len(data)) for path, data in self.files.items()]
+        directories = {Path(path).parent.as_posix() for path in self.files}
+        return [FakeRemoteFile(path, len(data)) for path, data in self.files.items()] + [
+            FakeRemoteFile(path, 0) for path in sorted(directories)]
 
     def upload_folder(self, repo_id: str, repo_type: str, folder_path: Path, *, path_in_repo: str,
                       commit_message: str, max_workers: int, use_cache: bool, disable_tqdm: bool,
@@ -104,8 +108,10 @@ class FakePublishHub:
         assert tracker_path.parent.name == 'tracker' and tracker_path.parent != folder_path
         tracker_path.write_text('test tracker', encoding='utf-8')
         self.folders.append(path_in_repo)
-        for file in folder_path.iterdir():
-            self.files[f'{path_in_repo}/{file.name}'] = file.read_bytes() + (b'x' if self.bad_size else b'')
+        for file in folder_path.rglob('*'):
+            if file.is_file():
+                name = file.relative_to(folder_path).as_posix()
+                self.files[f'{path_in_repo}/{name}'] = file.read_bytes() + (b'x' if self.bad_size else b'')
 
     def upload_file(self, repo_id: str, repo_type: str, path_or_fileobj: bytes,
                     path_in_repo: str, *, disable_tqdm: bool) -> None:
@@ -123,7 +129,7 @@ def publisher_options(root: Path) -> Options:
     output.mkdir()
     config = root / 'train.yaml'
     config.write_bytes(b'runtime: {}\n')
-    return Options(output, config, root / 'state', 'test/model', 'run', 300.0, 8, 5, 0)
+    return Options(output, config, root / 'state', 'test/model', 'run', 300.0, 8, 5, 0, root / 'sds' / 'data.sock')
 
 
 def write_publish_fixture(root: Path, step: str, kind: str, files: tuple[str, ...]) -> None:
@@ -187,6 +193,100 @@ def test_publisher_rejects_mismatched_remote_size(tmp_path: Path) -> None:
         publisher.cycle(threading.Event(), False)
     assert not publisher.state['checkpoints'] and not publisher.path.exists() and not hub.deleted
     assert 'run/latest.json' not in hub.files and not (publisher.tracker / 'step-000100').exists()
+
+
+def test_publisher_syncs_redeploy_telemetry(tmp_path: Path) -> None:
+    opt = publisher_options(tmp_path)
+    socket_dir = opt.sds_socket.parent
+    socket_dir.mkdir()
+    (socket_dir / 'data.sock').write_bytes(b'ignored')
+    (socket_dir / 'data.sock.owner.lock').write_bytes(b'ignored')
+    queue = socket_dir / 'data.sock.queue.json'
+    queue.write_bytes(b'{"cycle":0,"completed":[]}\n')
+    ack = socket_dir / 'data.sock.queue.ack.log'
+    ack.write_bytes(b'0\tshard.tar\n0\tincomplete')
+    (opt.output / 'train.log').write_bytes(b'log line\n')
+    swan = opt.output / 'swanlab/run-example'
+    swan.mkdir(parents=True)
+    (swan / 'run.swanlab').write_bytes(b'swanlab')
+    (swan / 'private.env').write_bytes(b'excluded')
+    (swan / 'process.pid').write_bytes(b'excluded')
+    hub = FakePublishHub(FakeRepoInfo(1, True))
+    pub = Publisher(hub, opt)
+    pub.path.write_text(json.dumps({'repo_id': opt.repo_id, 'repo_prefix': opt.prefix, 'checkpoints': {},
+                                  'samples': {}, 'telemetry_size': 0, 'telemetry_at': 0.0}), encoding='utf-8')
+    pub = Publisher(hub, opt)
+    pub.cycle(threading.Event(), False)
+    assert hub.files['run/sds-state/data.sock.queue.json'] == queue.read_bytes()
+    assert hub.files['run/sds-state/data.sock.queue.ack.log'] == b'0\tshard.tar\n'
+    assert hub.files['run/train.log'] == b'log line\n'
+    assert hub.files['run/swanlab/run-example/run.swanlab'] == b'swanlab'
+    assert not any(p.endswith(('.sock', '.env', '.pid', '.lock')) for p in hub.files)
+    pointer = json.loads(hub.files['run/latest.json'])
+    assert pointer['sds_state_files'] == ['data.sock.queue.ack.log', 'data.sock.queue.json'] and pointer['has_swanlab']
+    ack.write_bytes(b'')
+    pub._telemetry(pub.state['telemetry_at'] + 301)
+    assert 'run/sds-state/data.sock.queue.ack.log' not in hub.files and hub.folders == ['run/swanlab']
+
+
+def archive_bytes(entries: dict[str, bytes]) -> bytes:
+    data = BytesIO()
+    with tarfile.open(fileobj=data, mode='w:gz') as handle:
+        for path, contents in entries.items():
+            member = tarfile.TarInfo(path)
+            member.size = len(contents)
+            handle.addfile(member, BytesIO(contents))
+    return data.getvalue()
+
+
+def test_redeploy_restores_latest_verified_checkpoint(tmp_path: Path) -> None:
+    class DownloadHub(FakePublishHub):
+        def download_file(self, repo_id: str, repo_type: str, file_path: str, *, local_dir: Path,
+                          revision: str | None, file_size: int | None) -> Path:
+            target = local_dir / file_path
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_bytes(self.files[file_path])
+            return target
+
+        def download_repo(self, repo_id: str, repo_type: str, *, local_dir: Path, revision: str | None,
+                          max_workers: int) -> Path:
+            assert repo_id == redeploy.QWEN_REPO and revision == 'a' * 40
+            local_dir.mkdir(parents=True, exist_ok=True)
+            for name in (redeploy.QWEN_WEIGHTS, 'config.json', 'tokenizer.json'):
+                (local_dir / name).write_bytes(b'qwen')
+            return local_dir
+
+    hub = DownloadHub(FakeRepoInfo(1, True))
+    assets = {name: b'weight' for name in redeploy.MODELS}
+    assets.update({'data-mix-inventory.tar.gz': archive_bytes({'inventory/artist.json': b'{}', 'combined.json': b'{}'}),
+                   'deps-src.tar.gz': archive_bytes({'SakuraMoon/src/sakuramoon/__init__.py': b'',
+                                                      'Sakuradatasetservice/src/sakuradatasetservice/__init__.py': b''}),
+                   'env-dtk2604-py311.tar.gz': b'skipped', 'kernel-cache-gfx936.tar.gz': b'skipped'})
+    hub.files.update({f'bootstrap/{name}': data for name, data in assets.items()})
+    hub.files['bootstrap/MANIFEST.json'] = json.dumps({'schema_version': 1, 'qwen_model_id': redeploy.QWEN_REPO,
+        'qwen_revision': 'a' * 40, 'files': {name: {'size': len(data), 'sha256': hashlib.sha256(data).hexdigest()}
+                                           for name, data in assets.items()}}).encode()
+    hub.files['run/latest.json'] = json.dumps({'repo_prefix': 'run', 'latest_step': 100,
+        'latest_checkpoint': 'run/checkpoints/step-000100', 'verified_checkpoints': ['step-000100']}).encode()
+    hub.files.update({f'run/checkpoints/step-000100/{f}': b'latest' for f in redeploy.CHECKPOINT_FILES})
+    hub.files.update({'run/checkpoints/step-000001/trainer.pt': b'old', 'run/swanlab/run-example/abc': b'abc',
+                      'run/samples/step-000100/grid.png': b'png', 'run/metrics.jsonl': b'metrics',
+                      'run/sds-state/data.sock.queue.json': b'{}'})
+    project, stage = tmp_path / 'sakura-hdm', tmp_path / 'stage'
+    project.mkdir()
+    opt = redeploy.Options(tmp_path, 'test/model', 'run', redeploy.QWEN_REPO, True, True)
+    result = redeploy.restore(hub, opt, project, stage)
+    assert result.name == 'step-000100' and (result / 'trainer.pt').read_bytes() == b'latest'
+    assert not (result.parent / 'step-000001').exists()
+    assert (project / 'tmp/data-mix/inventory/artist.json').is_file()
+    assert (tmp_path / 'SakuraMoon/src/sakuramoon/__init__.py').is_file()
+    assert (project / 'tmp/data-mix/state-24-workers/data.sock.queue.json').is_file()
+    assert (project / 'runs/run/samples/step-000100/grid.png').is_file()
+    assert 'max_split_size_mb:256' in redeploy.commands(opt, project, result)[2]
+    unsafe = tmp_path / 'unsafe.tar.gz'
+    unsafe.write_bytes(archive_bytes({'inventory/../../escape': b'no'}))
+    with pytest.raises(redeploy.RestoreError, match='Unsafe'):
+        redeploy.extract_archive(unsafe, project, ('inventory',), False)
 
 
 def test_runtime_precision(tmp_path: Path) -> None:
