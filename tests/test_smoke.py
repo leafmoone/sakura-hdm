@@ -1,5 +1,5 @@
 from collections.abc import Callable
-from dataclasses import replace
+from dataclasses import dataclass, replace
 from functools import partial
 from io import BytesIO
 import json
@@ -22,6 +22,7 @@ from sakura_hdm.text_encoder import FrozenQwenTextEncoder
 from sakura_hdm.optim import HybridCMuon
 from sakura_hdm.xut_flat import (FlatXUDiT, expand_modulations, gated_residual, powlu_mul,
                                  transfer_tensor, transfer_widened_weights)
+from scripts.ms_publish import Options, PrivateRepoRequired, PublishError, Publisher, ensure_repo, locked
 from scripts.train import TrainerState, Trainable, prune_checkpoints, read_trainer_state, write_checkpoint
 
 if TYPE_CHECKING:
@@ -56,6 +57,136 @@ def test_config_and_segmented_widen() -> None:
     torch.testing.assert_close(new.view(3, 8, 8)[:, :4, :4], old.view(3, 4, 4))
     assert not new.view(3, 8, 8)[:, :4, 4:].any()
     torch.testing.assert_close(new.view(3, 8, 8)[:, 4:, :4], torch.full((3, 4, 4), 0.25))
+
+
+@dataclass(frozen=True)
+class FakeRepoInfo:
+    visibility: int
+    private: bool
+
+
+@dataclass(frozen=True)
+class FakeRemoteFile:
+    path: str
+    size: int
+
+
+class FakePublishHub:
+    def __init__(self, repo: FakeRepoInfo | None) -> None:
+        self.repo = repo
+        self.files: dict[str, bytes] = {}
+        self.folders: list[str] = []
+        self.deleted: list[str] = []
+        self.listings = 0
+        self.bad_size = False
+
+    def repo_exists(self, repo_id: str, repo_type: str) -> bool:
+        return self.repo is not None
+
+    def create_repo(self, repo_id: str, repo_type: str, *, visibility: str, description: str) -> FakeRepoInfo:
+        assert visibility == 'private'
+        self.repo = FakeRepoInfo(1, True)
+        return self.repo
+
+    def get_repo(self, repo_id: str, repo_type: str) -> FakeRepoInfo:
+        assert self.repo is not None
+        return self.repo
+
+    def list_repo_files(self, repo_id: str, repo_type: str, *, recursive: bool) -> list[FakeRemoteFile]:
+        assert recursive
+        self.listings += 1
+        return [FakeRemoteFile(path, len(data)) for path, data in self.files.items()]
+
+    def upload_folder(self, repo_id: str, repo_type: str, folder_path: Path, *, path_in_repo: str,
+                      commit_message: str, max_workers: int, use_cache: bool, disable_tqdm: bool,
+                      tracker_path: Path) -> None:
+        assert (max_workers, use_cache, disable_tqdm) == (8, True, True)
+        assert tracker_path.parent.name == 'tracker' and tracker_path.parent != folder_path
+        tracker_path.write_text('test tracker', encoding='utf-8')
+        self.folders.append(path_in_repo)
+        for file in folder_path.iterdir():
+            self.files[f'{path_in_repo}/{file.name}'] = file.read_bytes() + (b'x' if self.bad_size else b'')
+
+    def upload_file(self, repo_id: str, repo_type: str, path_or_fileobj: bytes,
+                    path_in_repo: str, *, disable_tqdm: bool) -> None:
+        assert disable_tqdm
+        self.files[path_in_repo] = path_or_fileobj
+
+    def delete_files(self, repo_id: str, repo_type: str, file_paths: list[str], *, commit_message: str) -> None:
+        self.deleted.extend(file_paths)
+        for path in file_paths:
+            del self.files[path]
+
+
+def publisher_options(root: Path) -> Options:
+    output = root / 'run'
+    output.mkdir()
+    config = root / 'train.yaml'
+    config.write_bytes(b'runtime: {}\n')
+    return Options(output, config, root / 'state', 'test/model', 'run', 300.0, 8, 5, 0)
+
+
+def write_publish_fixture(root: Path, step: str, kind: str, files: tuple[str, ...]) -> None:
+    folder = root / kind / step
+    folder.mkdir(parents=True)
+    for name in files:
+        (folder / name).write_bytes(b'artifact')
+
+
+def test_publisher_incremental_retention_and_privacy(tmp_path: Path) -> None:
+    opt = publisher_options(tmp_path)
+    weights = ('trainable.safetensors', 'trainer.pt')
+    for step in (500, 600, 700, 800, 900, 1000):
+        write_publish_fixture(opt.output, f'step-{step:06}', 'checkpoints', weights)
+    write_publish_fixture(opt.output, '.tmp-step-002000', 'checkpoints', weights)
+    write_publish_fixture(opt.output, 'step-003000', 'checkpoints', weights[:1])
+    write_publish_fixture(opt.output, 'step-004000', 'checkpoints', weights)
+    (opt.output / 'checkpoints/step-004000/trainer.pt').write_bytes(b'')
+    write_publish_fixture(opt.output, 'step-000500', 'samples', ('grid.png',))
+    (opt.output / 'metrics.jsonl').write_bytes(b'{"step":1000}\n{"unfinished":')
+    hub = FakePublishHub(None)
+    ensure_repo(hub, opt.repo_id)
+    assert hub.repo == FakeRepoInfo(1, True)
+    for step in (50, 100):
+        name = f'step-{step:06}'
+        hub.files.update({f'run/checkpoints/{name}/{file}': b'older' for file in weights})
+    with locked(opt.state_dir / 'publisher.lock'):
+        pub = Publisher(hub, opt)
+        (pub.tracker / 'step-000100').write_bytes(b'tracked')
+        pub.cycle(threading.Event(), False)
+        assert [p.rsplit('/', 1)[1] for p in hub.folders if '/checkpoints/' in p] == [
+            'step-001000', 'step-000900', 'step-000800', 'step-000700', 'step-000600']
+        assert hub.folders[1] == 'run/samples/step-000500' and hub.listings == len(hub.folders) + 1
+        assert set(hub.deleted) == {f'run/checkpoints/step-{step:06}/{file}'
+                                    for step in (50, 100) for file in weights}
+        assert not (pub.tracker / 'step-000100').exists()
+        pointer = json.loads(hub.files['run/latest.json'])
+        assert pointer['latest_step'] == 1000 and pointer['latest_checkpoint'] == 'run/checkpoints/step-001000'
+        assert pointer['verified_checkpoints'] == [p.rsplit('/', 1)[1] for p in hub.folders if '/checkpoints/' in p]
+        assert pointer['verified_samples'] == ['step-000500']
+        assert hub.files['run/metrics.jsonl'] == b'{"step":1000}\n'
+        pub.cycle(threading.Event(), False)
+        assert len(hub.folders) == 6 and hub.listings == 7
+        Publisher(hub, opt).cycle(threading.Event(), False)
+        assert len(hub.folders) == 6 and hub.listings == 8
+    public = FakePublishHub(FakeRepoInfo(5, False))
+    with pytest.raises(PrivateRepoRequired):
+        ensure_repo(public, opt.repo_id)
+    with pytest.raises(PrivateRepoRequired):
+        Publisher(public, opt).cycle(threading.Event(), False)
+    assert not public.folders and not public.files
+
+
+def test_publisher_rejects_mismatched_remote_size(tmp_path: Path) -> None:
+    opt = publisher_options(tmp_path)
+    write_publish_fixture(opt.output, 'step-000100', 'checkpoints', ('trainable.safetensors', 'trainer.pt'))
+    hub = FakePublishHub(FakeRepoInfo(1, True))
+    hub.bad_size = True
+    publisher = Publisher(hub, opt)
+    with pytest.raises(PublishError, match='Remote size verification failed'):
+        publisher.cycle(threading.Event(), False)
+    assert not publisher.state['checkpoints'] and not publisher.path.exists() and not hub.deleted
+    assert 'run/latest.json' not in hub.files and not (publisher.tracker / 'step-000100').exists()
 
 
 def test_runtime_precision(tmp_path: Path) -> None:
