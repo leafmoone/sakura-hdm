@@ -102,7 +102,8 @@ def create_run(config: TrainConfig, root: Path, resume: Path | None, device: tor
     qwen = FrozenQwenTextEncoder(root / config.paths.qwen_dir, config.model.qwen, config.model.connector, device)
     vae = FrozenMageVAE(root / config.paths.mage_vae_file, device)
     optimizer = HybridCMuon(model.dit, model.connector, config.optim)
-    scaler = torch.amp.GradScaler('cuda', init_scale=64.0, growth_interval=2000, enabled=True)
+    scaler = torch.amp.GradScaler('cuda', init_scale=64.0, growth_interval=2000,
+                                  enabled=(config.runtime.precision == 'fp16'))
     torch.manual_seed(config.runtime.seed + rank)
     return Run(device, model, ddp, qwen, vae, optimizer, scaler)
 
@@ -125,6 +126,7 @@ def optimizer_update(run: Run, source: Iterator[PreparedMicroBatch], config: Tra
     run.optimizer.zero_grad(set_to_none=True)
     set_cosine_lr(run.optimizer, config.optim, step)
     accum = config.optim.grad_accum_steps
+    amp_dtype = torch.bfloat16 if config.runtime.precision == 'bf16' else torch.float16
     mean_loss = torch.zeros((), device=run.device, dtype=torch.float32)
     timings: list[tuple[torch.cuda.Event, ...]] = []
     max_tokens = 0
@@ -142,7 +144,7 @@ def optimizer_update(run: Run, source: Iterator[PreparedMicroBatch], config: Tra
         t, noisy, target = flow_inputs(clean, config.flow.logit_mean, config.flow.logit_std)
         connector_done = torch.cuda.Event(enable_timing=True) if timed else None
         with run.ddp.no_sync() if i + 1 < accum else nullcontext():
-            with torch.autocast('cuda', dtype=torch.float16):
+            with torch.autocast('cuda', dtype=amp_dtype):
                 pred = run.ddp(hidden, noisy, t, batch.lengths, batch.pos_map, batch.aspect_ratio, connector_done)
             if connector_done is not None:
                 events.append(connector_done)
@@ -158,10 +160,20 @@ def optimizer_update(run: Run, source: Iterator[PreparedMicroBatch], config: Tra
     opt_start = marker() if timed else None
     run.scaler.unscale_(run.optimizer)
     norm = nn.utils.clip_grad_norm_(run.model.parameters(), config.optim.grad_clip, foreach=True)
-    before = run.scaler.get_scale()
-    run.scaler.step(run.optimizer)
-    run.scaler.update()
-    applied = run.scaler.get_scale() >= before
+    # The loss is local to each rank; all ranks must make the same update decision.
+    finite = (torch.isfinite(norm) & torch.isfinite(mean_loss)).to(torch.int32)
+    dist.all_reduce(finite, op=dist.ReduceOp.MIN)
+    applied = bool(finite.item())
+    if run.scaler.is_enabled():
+        before = run.scaler.get_scale()
+        if applied:
+            run.scaler.step(run.optimizer)
+            run.scaler.update()
+            applied = run.scaler.get_scale() >= before
+        else:
+            run.scaler.update(new_scale=before * run.scaler.get_backoff_factor())
+    elif applied:
+        run.optimizer.step()
     opt_events = (opt_start, marker()) if opt_start is not None else None
     return Update(applied, mean_loss, norm, timings, opt_events, max_tokens, min_tokens)
 
@@ -182,8 +194,15 @@ def read_trainer_state(path: Path) -> TrainerState:
     return torch.load(path / 'trainer.pt', map_location='cpu', weights_only=True)
 
 
+def prune_checkpoints(parent: Path, keep_last: int) -> None:
+    saved = sorted((p for p in parent.iterdir() if p.is_dir() and not p.is_symlink() and re.fullmatch(r'step-\d{6,}', p.name)),
+                   key=lambda p: int(p.name[5:]))
+    for old in saved[:-keep_last]:
+        shutil.rmtree(old)
+
+
 def checkpoint_save(run: Run, output: Path, step: int, rank: int, world: int, prompts: list[str], seen: int,
-                    rng: random.Random, keep_last: int, keep_every: int) -> Path:
+                    rng: random.Random, keep_last: int) -> Path:
     states: list[tuple[torch.Tensor, torch.Tensor]] = [None] * world  # type: ignore[list-item]
     dist.all_gather_object(states, (torch.get_rng_state(), torch.cuda.get_rng_state(run.device)))
     parent = output / 'checkpoints'
@@ -194,10 +213,7 @@ def checkpoint_save(run: Run, output: Path, step: int, rank: int, world: int, pr
             state = TrainerState(step=step, optimizer=run.optimizer.state_dict(), scaler=run.scaler.state_dict(),
                                  rng=states, reservoir=prompts, reservoir_seen=seen, reservoir_rng=rng.getstate())
             write_checkpoint(run.model, state, target)
-            saved = sorted((p for p in parent.iterdir() if p.is_dir() and re.fullmatch(r'step-\d{6,}', p.name)), key=lambda p: int(p.name[5:]))
-            for old in saved[:-keep_last]:
-                if int(old.name[5:]) % keep_every != 0:
-                    shutil.rmtree(old)
+            prune_checkpoints(parent, keep_last)
         except OSError as error:
             failure[0] = str(error)
     dist.broadcast_object_list(failure, src=0)
@@ -283,6 +299,7 @@ def main() -> None:
             if rank == 0:
                 print(json.dumps({'event': 'start', 'resume_step': step, 'global_batch': config.optim.global_batch_size,
                                   'micro': config.optim.micro_batch_size, 'accum': config.optim.grad_accum_steps,
+                                  'precision': config.runtime.precision, 'grad_scaler': run.scaler.is_enabled(),
                                   'data_stream': 'live SDS; worker buffers are not restored'}), flush=True)
             source = CudaPrefetcher(make_loader(config, root, rank, world, ()), device)
             failed = 0
@@ -293,9 +310,10 @@ def main() -> None:
                 if not update.applied:
                     failed += 1
                     if rank == 0:
-                        print(f'FP16 overflow before update {step + 1}, retrying at scale {run.scaler.get_scale()}', flush=True)
+                        retry = f'retrying at scale {run.scaler.get_scale()}' if run.scaler.is_enabled() else 'retrying without loss scaling'
+                        print(f'{config.runtime.precision.upper()} overflow before update {step + 1}, {retry}', flush=True)
                     if failed >= 12:
-                        raise FloatingPointError('FP16 loss scaler repeatedly skipped optimizer updates')
+                        raise FloatingPointError(f'{config.runtime.precision.upper()} repeatedly skipped optimizer updates')
                     continue
                 failed = 0
                 step += 1
@@ -325,7 +343,7 @@ def main() -> None:
                 if save or sample:
                     run.optimizer.zero_grad(set_to_none=True)
                 if save:
-                    checkpoint = checkpoint_save(run, output, step, rank, world, reservoir, seen, rng, r.keep_last_checkpoints, r.keep_milestone_every)
+                    checkpoint = checkpoint_save(run, output, step, rank, world, reservoir, seen, rng, r.keep_last_checkpoints)
                     if rank == 0:
                         print(f'CHECKPOINT {checkpoint}', flush=True)
                 if sample:

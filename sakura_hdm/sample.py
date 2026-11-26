@@ -38,21 +38,25 @@ def save_preview(dit: nn.Module, connector: nn.Module, qwen: FrozenQwenTextEncod
     rows = [tokenize_prompt(p, tokenizer, config.model.qwen.max_tokens) for p in captions]
     ids, lengths = pack_sequences([*rows, *([(pad,)] * count)])
     hidden = qwen(ids.to(device), None, lengths)
-    edge = config.data.resolution[0] // config.model.vae.downsample_factor
-    pos = make_cropped_pos(0, 0, edge, edge, edge).to(device).expand(2 * count, -1, -1).contiguous()
-    aspect = torch.ones(2 * count, device=device, dtype=torch.float32)
+    target_h, target_w = config.data.resolution
+    factor = config.model.vae.downsample_factor
+    lat_h, lat_w = target_h // factor, target_w // factor
+    token_h, token_w = lat_h // config.model.xut.patch_size, lat_w // config.model.xut.patch_size
+    pos = make_cropped_pos(0, 0, token_h, token_w, token_h, token_w).to(device).expand(2 * count, -1, -1).contiguous()
+    aspect = torch.full((2 * count,), target_w / target_h, device=device, dtype=torch.float32)
     generator = torch.Generator(device=device).manual_seed(config.runtime.seed + step)
-    latents = torch.randn((count, config.model.vae.latent_channels, edge, edge), generator=generator,
+    latents = torch.randn((count, config.model.vae.latent_channels, lat_h, lat_w), generator=generator,
                           dtype=torch.float32, device=device)
     steps, cfg = config.runtime.sample_steps, config.runtime.sample_cfg
+    amp_dtype = torch.bfloat16 if config.runtime.precision == 'bf16' else torch.float16
     was_training = dit.training
     dit.eval()
     try:
-        with torch.autocast(device.type, dtype=torch.float16):
+        with torch.autocast(device.type, dtype=amp_dtype):
             text = connector(hidden)
         for index in range(steps):
             t = torch.full((2 * count,), 1 - index / steps, device=device, dtype=torch.float32)
-            with torch.autocast(device.type, dtype=torch.float16):
+            with torch.autocast(device.type, dtype=amp_dtype):
                 v = dit(torch.cat((latents, latents)), t, text, lengths, pos, aspect)
             cond, uncond = v.float().chunk(2)
             latents = latents - (uncond + cfg * (cond - uncond)) / steps

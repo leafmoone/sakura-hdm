@@ -82,10 +82,9 @@ class NlDropout:
 @dataclass(frozen=True)
 class CaptionDropout:
     all_condition: float
-    condition_route: float
-    condition_only: float
     tag: float
     candidate_source: float
+    nl_all: float
     nl: NlDropout
 
 
@@ -105,6 +104,16 @@ class TransparentConfig:
 
 
 @dataclass(frozen=True)
+class ArbConfig:
+    enabled: bool
+    base_area: int
+    quantum: int
+    min_short_edge: int
+    max_aspect_ratio: float
+    min_crop_retention: float
+
+
+@dataclass(frozen=True)
 class DataConfig:
     resolution: tuple[int, int]
     crop_alignment: int
@@ -115,6 +124,7 @@ class DataConfig:
     shuffle_buffer: int
     request_timeout_seconds: float
     no_upscale: bool
+    arb: ArbConfig
     transparent_background: TransparentConfig
 
 
@@ -156,7 +166,6 @@ class RuntimeConfig:
     log_every_steps: int
     save_every_steps: int
     keep_last_checkpoints: int
-    keep_milestone_every: int
     sample_every_steps: int
     sample_count: int
     sample_steps: int
@@ -210,21 +219,32 @@ def load_train_config(config_path: Path) -> TrainConfig:
     config = _parse(TrainConfig, yaml.safe_load(config_path.read_text(encoding='utf-8')), 'train')
     m, d, o, r = config.model, config.data, config.optim, config.runtime
     x, c = m.xut, m.connector
-    _check(r.precision == 'fp16' and m.qwen.dtype in ('float16', 'bfloat16') and m.vae.dtype == 'bfloat16', 'Expected FP16 training, FP16 or BF16 Qwen, and BF16 VAE')
+    _check(r.precision in ('fp16', 'bf16'), "runtime.precision must be 'fp16' or 'bf16'")
+    _check(m.qwen.dtype in ('float16', 'bfloat16') and m.vae.dtype == 'bfloat16', 'Expected FP16 or BF16 Qwen, and BF16 VAE')
     _check(m.qwen.attn_implementation in ('flash_attention_2', 'sdpa', 'eager') and 1 <= m.qwen.max_tokens <= 512, 'Invalid Qwen attention or token limit')
     _check(c.num_layers == len(c.layer_indices) == len(set(c.layer_indices)) == 4 and all(-24 <= i < 0 for i in c.layer_indices), 'Connector requires four distinct negative Qwen layer indices')
     _check(c.input_dim == 2048 and c.output_dim == x.ctx_dim == 1024 and c.norm_eps > 0, 'Invalid connector dimensions or norm epsilon')
     _check((m.vae.latent_channels, m.vae.downsample_factor, x.input_dim, x.patch_size) == (128, 16, 128, 1), 'Expected 128-channel 16x VAE and patch size 1')
     _check((x.dim, x.heads, x.dim_head, x.mlp_dim, x.depth, x.enc_blocks, x.dec_blocks, x.prev_tread_depth, x.post_tread_depth) == (1280, 20, 64, 4096, 4, 1, 3, 1, 3), 'Unexpected widened XUT architecture')
     _check(x.powlu_m > 0 and 0 <= x.tread_dropout < 1, 'Invalid XUT activation or TREAD rate')
-    _check(d.resolution == (256, 256) and d.crop_alignment == 16, 'Expected 256-square images with alignment 16')
+    alignment = m.vae.downsample_factor * x.patch_size
+    _check(d.crop_alignment == alignment and all(edge > 0 and edge % alignment == 0 for edge in d.resolution),
+           f'Resolution dimensions must be positive multiples of {alignment}, with matching crop_alignment')
+    arb = d.arb
+    _check(arb.base_area > 0 and math.isqrt(arb.base_area) ** 2 == arb.base_area
+           and arb.quantum > 0 and arb.min_short_edge > 0
+           and arb.max_aspect_ratio >= 1 and 0 < arb.min_crop_retention <= 1,
+           'ARB requires square positive base area, positive quantum and short edge, aspect >= 1, and retention in (0, 1]')
+    if arb.enabled:
+        _check(d.resolution[0] == d.resolution[1] and d.resolution[0] in (256, 512, 768, 1024),
+               'ARB requires a square stage resolution of 256, 512, 768 or 1024')
     _check(d.num_workers >= 0 and min(d.prefetch_factor, d.length_sort_window_batches, d.shuffle_buffer, d.request_timeout_seconds) > 0, 'Invalid data workers, buffers, or timeout')
     _check(d.transparent_background.composite_color == 'white', 'Only white alpha compositing is supported')
     p = config.caption.dropout
-    _check(all(0 <= v <= 1 for v in (p.all_condition, p.condition_route, p.condition_only, p.tag, p.candidate_source, *(getattr(p.nl, f.name) for f in fields(p.nl)))), 'Caption dropout probabilities must be in [0, 1]')
+    _check(all(0 <= v <= 1 for v in (p.all_condition, p.tag, p.candidate_source, p.nl_all, *(getattr(p.nl, f.name) for f in fields(p.nl)))), 'Caption dropout probabilities must be in [0, 1]')
     _check(config.flow.logit_std > 0, 'Flow logit standard deviation must be positive')
     _check(min(o.global_batch_size, o.micro_batch_size, o.grad_accum_steps, o.max_steps, o.eps, o.grad_clip) > 0, 'Batch sizes, max_steps, eps, and gradient clip must be positive')
     _check(0 <= o.warmup_steps <= o.max_steps and 0 <= o.min_lr_ratio <= 1 and o.weight_decay >= 0 and all(0 <= v < 1 for v in (*o.betas, o.cmuon_momentum)), 'Invalid optimizer/schedule hyperparameters')
     _check(all(getattr(o.peak_lrs, f.name) > 0 for f in fields(o.peak_lrs)), 'Peak LRs must be positive')
-    _check(r.seed >= 0 and r.swanlab_mode in ('offline', 'online', 'disabled') and r.sample_count == 6 and r.sample_cfg >= 0 and min(r.log_every_steps, r.save_every_steps, r.keep_last_checkpoints, r.keep_milestone_every, r.sample_every_steps, r.sample_steps) > 0, 'Invalid logging/checkpoint/preview policy')
+    _check(r.seed >= 0 and r.swanlab_mode in ('offline', 'online', 'disabled') and r.sample_count == 6 and r.sample_cfg >= 0 and min(r.log_every_steps, r.save_every_steps, r.keep_last_checkpoints, r.sample_every_steps, r.sample_steps) > 0, 'Invalid logging/checkpoint/preview policy')
     return config

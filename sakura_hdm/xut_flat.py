@@ -55,7 +55,8 @@ def powlu_mul(w12_out: torch.Tensor, m: float) -> torch.Tensor:
     gf = gate.float()
     pos = gf.clamp_min(1e-6)
     act = torch.where(gf > 0, pos.pow(m / (pos.sqrt() + 1.0)) * torch.sigmoid(gf), F.silu(gf))
-    return (act * val.float()).clamp(-65504.0, 65504.0).to(w12_out.dtype)
+    product = act * val.float()
+    return (product.clamp(-65504.0, 65504.0) if w12_out.dtype == torch.float16 else product).to(w12_out.dtype)
 
 
 @dataclass(frozen=True)

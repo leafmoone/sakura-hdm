@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from collections import defaultdict
 from collections.abc import Iterable, Iterator
 from dataclasses import asdict, dataclass, replace
 import io
@@ -8,7 +9,7 @@ from pathlib import Path
 import random
 import struct
 import tarfile
-from typing import TYPE_CHECKING, Protocol, TypeVar
+from typing import TYPE_CHECKING, Protocol, TypeVar, cast
 import zlib
 
 import numpy as np
@@ -19,6 +20,7 @@ from torch.utils.data import DataLoader, IterableDataset, get_worker_info
 from .config import DataConfig, TrainConfig
 
 if TYPE_CHECKING:
+    from sakuramoon.data.buckets import BucketAssignment, BucketShape, StageEdge
     from sakuramoon.data.caption import CaptionPlan
 
 
@@ -99,44 +101,76 @@ def pad_sequences(tokens: list[tuple[int, ...]], pad: int) -> tuple[torch.Tensor
 def render_prompt(plan: CaptionPlan, tokenizer: Tokenizer, limit: int) -> tuple[str, tuple[int, ...]]:
     from sakuramoon.data.serialize import render_caption_segments
 
+    priority = {'artist': 0, 'character': 1}
+    plan = replace(plan, tags=tuple(sorted(plan.tags, key=lambda item: priority.get(item.source, 2))))
     while True:
-        body, condition = render_caption_segments(plan)
-        text = '\n\n'.join(segment for segment in (body, condition) if segment)
-        ids = tokenizer.encode(text, add_special_tokens=False)
+        body, _ = render_caption_segments(plan)
+        ids = tokenizer.encode(body, add_special_tokens=False)
         if len(ids) <= limit:
-            return text, tuple(ids or [padding_id(tokenizer)])
+            return body, tuple(ids or [padding_id(tokenizer)])
         if plan.nl_text is not None:
             plan = replace(plan, nl_text=None, selected_nl=None)
         elif plan.tags:
             plan = replace(plan, tags=plan.tags[:-1])
-        elif plan.condition is not None and len(plan.condition.tags) > 1:
-            plan = replace(plan, condition=replace(plan.condition, tags=plan.condition.tags[:-1]))
         else:
-            return text, tuple(ids[:limit])
+            return '', (padding_id(tokenizer),)
 
 
-def make_cropped_pos(top: int, left: int, height: int, width: int, edge: int) -> torch.Tensor:
-    scale = max(height, width)
-    y = ((torch.arange(top, top + edge, dtype=torch.float32) + 0.5) * 2 - height) / scale
-    x = ((torch.arange(left, left + edge, dtype=torch.float32) + 0.5) * 2 - width) / scale
+def make_cropped_pos(top: int, left: int, full_height: int, full_width: int,
+                     out_height: int, out_width: int) -> torch.Tensor:
+    scale = max(full_height, full_width)
+    y = ((torch.arange(top, top + out_height, dtype=torch.float32) + 0.5) * 2 - full_height) / scale
+    x = ((torch.arange(left, left + out_width, dtype=torch.float32) + 0.5) * 2 - full_width) / scale
     return torch.stack(torch.meshgrid(y, x, indexing='ij'), dim=-1).reshape(-1, 2)
 
 
-def shifted_square_crop(image: Image.Image, source_size: tuple[int, int], edge: int,
-                        alignment: int, seed: int) -> tuple[torch.Tensor, torch.Tensor, float]:
+def shifted_crop(image: Image.Image, source_size: tuple[int, int], target_size: tuple[int, int],
+                 alignment: int, seed: int) -> tuple[torch.Tensor, torch.Tensor, float]:
     w, h = source_size
-    scale = edge / min(w, h)
-    rw, rh = max(edge, int(w * scale)), max(edge, int(h * scale))
+    target_h, target_w = target_size
+    scale = max(target_w / w, target_h / h)
+    rw, rh = max(target_w, int(w * scale)), max(target_h, int(h * scale))
     rng = random.Random(seed)
-    left = rng.randrange(rw - edge) if rw > edge else 0
-    top = rng.randrange(rh - edge) if rh > edge else 0
+    left = rng.randrange(rw - target_w) if rw > target_w else 0
+    top = rng.randrange(rh - target_h) if rh > target_h else 0
     # Draft JPEGs have fewer decoded pixels but keep the original crop coordinates and aspect.
     dw, dh = image.size
-    box = (left * dw / rw, top * dh / rh, (left + edge) * dw / rw, (top + edge) * dh / rh)
-    cropped = image.resize((edge, edge), Image.Resampling.BICUBIC, box=box)
+    box = (left * dw / rw, top * dh / rh, (left + target_w) * dw / rw, (top + target_h) * dh / rh)
+    cropped = image.resize((target_w, target_h), Image.Resampling.BICUBIC, box=box)
     pixels = torch.from_numpy(np.array(cropped, dtype=np.uint8)).permute(2, 0, 1)
-    pos = make_cropped_pos(top // alignment, left // alignment, rh // alignment, rw // alignment, edge // alignment)
+    pos = make_cropped_pos(top // alignment, left // alignment, rh // alignment, rw // alignment,
+                           target_h // alignment, target_w // alignment)
     return pixels, pos, w / h
+
+
+def arb_buckets(config: DataConfig) -> tuple[BucketShape, ...]:
+    if not config.arb.enabled:
+        return ()
+    from sakuramoon.config.schema import DataBucketsConfig
+    from sakuramoon.data.buckets import generate_base_buckets, scale_buckets
+
+    arb = config.arb
+    base = generate_base_buckets(DataBucketsConfig(base_area_px=arb.base_area, quantum_px=arb.quantum,
+        min_short_edge_px=arb.min_short_edge, max_aspect_ratio=arb.max_aspect_ratio, transpose_closed=True))
+    shapes = tuple(s for s in scale_buckets(base, cast('StageEdge', config.resolution[0]))
+                   if s.height % config.crop_alignment == s.width % config.crop_alignment == 0)
+    if not shapes:
+        raise ValueError(f'No ARB buckets aligned to {config.crop_alignment} at {config.resolution}')
+    return shapes
+
+
+def bucketed_crop(image: Image.Image, assignment: BucketAssignment, alignment: int,
+                  seed: int) -> tuple[torch.Tensor, torch.Tensor, float]:
+    bw, bh = assignment.bucket.width, assignment.bucket.height
+    rw, rh = assignment.resized_width, assignment.resized_height
+    rng = random.Random(seed)
+    left, top = rng.randrange(rw - bw + 1), rng.randrange(rh - bh + 1)
+    dw, dh = image.size
+    box = left * dw / rw, top * dh / rh, (left + bw) * dw / rw, (top + bh) * dh / rh
+    crop = image.resize((bw, bh), Image.Resampling.BICUBIC, box=box)
+    pixels = torch.from_numpy(np.array(crop, dtype=np.uint8)).permute(2, 0, 1)
+    th, tw = bh // alignment, bw // alignment
+    return pixels, make_cropped_pos(0, 0, th, tw, th, tw), assignment.source_width / assignment.source_height
 
 
 def collate_rows(rows: list[PreparedRow]) -> PreparedMicroBatch:
@@ -151,6 +185,7 @@ def read_rows(path: Path, shard_name: str, cycle: int, config: TrainConfig, toke
     import webdataset
     from sakuramoon.config.schema import DataTransparentBackgroundConfig
     from sakuramoon.data import caption
+    from sakuramoon.data.buckets import BucketRejection, assign_bucket
     from sakuramoon.data.image_ops import ImageMetadataError, ImageRejected, normalize_image
     from sakuramoon.data.metadata import MetadataFieldMapping, parse_shard_metadata
     from sakuramoon.data.pipeline import (PipelineSampleError, PipelineSampleRejected, _MAX_DECODE_DIMENSION,
@@ -161,12 +196,16 @@ def read_rows(path: Path, shard_name: str, cycle: int, config: TrainConfig, toke
     dropout = config.caption.dropout
     # This pinned SakuraMoon API exposes this probability as a module constant, not a plan argument.
     caption.ALL_CONDITION_DROPOUT = dropout.all_condition
-    probabilities = caption.CaptionDropoutProbabilities(dropout.condition_route, dropout.condition_only,
-                                                        dropout.tag, dropout.candidate_source,
-                                                        caption.NlDropoutProbabilities(**asdict(dropout.nl)))
+    probabilities = caption.CaptionDropoutProbabilities(condition_route=1.0, condition_only=0.0,
+                                                        tag=dropout.tag, candidate_source=dropout.candidate_source,
+                                                        nl=caption.NlDropoutProbabilities(**asdict(dropout.nl)), nl_all=dropout.nl_all)
     alpha = DataTransparentBackgroundConfig(**asdict(config.data.transparent_background))
     field_map = MetadataFieldMapping(id_field='id')
-    edge = config.data.resolution[0]
+    target_h, target_w = config.data.resolution
+    buckets = arb_buckets(config.data)
+    min_long = min((s.width for s in buckets), default=0)
+    min_short = min((min(s.width, s.height) for s in buckets), default=min(target_h, target_w))
+    stage = f'train-{target_h}x{target_w}'
     padding_id(tokenizer)
 
     def handle_archive_error(error: Exception) -> bool:
@@ -185,19 +224,24 @@ def read_rows(path: Path, shard_name: str, cycle: int, config: TrainConfig, toke
                 continue
             sample = parse_shard_metadata(adapt_modelscope_metadata(metadata), fields=field_map,
                                           sample_key=f'{shard_name}\0{raw["__key__"]}')
-            rng = rng_identity(base_seed=config.runtime.seed, stage='train256', cycle_index=cycle, sample_id=sample.id)
+            rng = rng_identity(base_seed=config.runtime.seed, stage=stage, cycle_index=cycle, sample_id=sample.id)
             fields = parse_modelscope_caption_fields(metadata)
             payload = _image_bytes(raw)
             width, height = _probe_image_dimensions(payload)
             if (width * height > _MAX_DECODE_PIXELS or max(width, height) > _MAX_DECODE_DIMENSION
-                    or (config.data.no_upscale and min(width, height) < edge)):
+                    or (config.data.no_upscale and (max(width, height) < min_long or min(width, height) < min_short))):
                 continue
             with Image.open(io.BytesIO(payload)) as decoded:
+                crop_w, crop_h = target_w, target_h
+                if buckets and 'exif' not in decoded.info:
+                    candidate = assign_bucket(width, height, buckets, min_crop_retention=config.data.arb.min_crop_retention)
+                    if not isinstance(candidate, BucketRejection):
+                        crop_w, crop_h = candidate.bucket.width, candidate.bucket.height
+                scale = max(crop_w / width, crop_h / height)
                 drafted = (decoded.format == 'JPEG' and decoded.mode in ('RGB', 'YCbCr')
-                           and 'exif' not in decoded.info and max(width, height) > 1024)
+                           and 'exif' not in decoded.info and scale < 0.5)
                 if drafted:
-                    scale = edge / min(width, height)
-                    decoded.draft('RGB', (2 * max(edge, int(width * scale)), 2 * max(edge, int(height * scale))))
+                    decoded.draft('RGB', (2 * max(crop_w, int(width * scale)), 2 * max(crop_h, int(height * scale))))
                 if alpha.enabled:
                     result = apply_transparent_white(decoded, fields, alpha)
                     if result.outcome.is_reject:
@@ -205,8 +249,16 @@ def read_rows(path: Path, shard_name: str, cycle: int, config: TrainConfig, toke
                     decoded, fields = result.image, result.fields
                 image = normalize_image(decoded)
                 source_size = (width, height) if drafted else image.size
-                pixels, pos, aspect = shifted_square_crop(image, source_size, edge, config.data.crop_alignment, rng.crop_seed)
-            plan = caption.build_caption_plan(fields, probabilities, condition_mode='artist_or_character', seed=rng.caption_seed)
+                if buckets:
+                    assignment = assign_bucket(*source_size, buckets, min_crop_retention=config.data.arb.min_crop_retention)
+                    if isinstance(assignment, BucketRejection):
+                        continue
+                    pixels, pos, aspect = bucketed_crop(image, assignment, config.data.crop_alignment, rng.crop_seed)
+                else:
+                    if config.data.no_upscale and (source_size[0] < target_w or source_size[1] < target_h):
+                        continue
+                    pixels, pos, aspect = shifted_crop(image, source_size, config.data.resolution, config.data.crop_alignment, rng.crop_seed)
+            plan = caption.build_caption_plan(fields, probabilities, condition_mode='artist', seed=rng.caption_seed)
             prompt, ids = render_prompt(plan, tokenizer, config.model.qwen.max_tokens)
         except (PipelineSampleRejected, PipelineSampleError, ImageMetadataError, ImageRejected,
                 OSError, SyntaxError, ValueError, TypeError, MemoryError, UnicodeDecodeError,
@@ -273,8 +325,11 @@ class MicroBatchStream(IterableDataset[PreparedMicroBatch]):
         tokenizer = load_tokenizer(self.root / self.config.paths.qwen_dir)
         size = self.config.optim.micro_batch_size
         window_limit = size * self.config.data.length_sort_window_batches
-        window: list[PreparedRow] = []
+        fixed: list[PreparedRow] = []
+        windows: dict[tuple[int, int], list[PreparedRow]] = defaultdict(list)
+        arb = self.config.data.arb.enabled
         for row in buffered_shuffle(self._rows(tokenizer, index, count), self.config.data.shuffle_buffer, rng):
+            window = windows[row.pixels.shape[1], row.pixels.shape[2]] if arb else fixed
             window.append(row)
             if len(window) == window_limit:
                 window.sort(key=lambda item: len(item.input_ids))
@@ -283,9 +338,10 @@ class MicroBatchStream(IterableDataset[PreparedMicroBatch]):
                 for batch in batches:
                     yield collate_rows(batch)
                 window.clear()
-        window.sort(key=lambda item: len(item.input_ids))
-        for i in range(0, len(window) - size + 1, size):
-            yield collate_rows(window[i:i + size])
+        for window in windows.values() if arb else (fixed,):
+            window.sort(key=lambda item: len(item.input_ids))
+            for i in range(0, len(window) - size + 1, size):
+                yield collate_rows(window[i:i + size])
 
 
 def make_loader(config: TrainConfig, root: Path, rank: int, world_size: int, replay: tuple[Path, ...]) -> DataLoader[PreparedMicroBatch]:

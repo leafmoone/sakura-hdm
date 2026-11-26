@@ -35,10 +35,9 @@ model:
 caption:
   dropout:
     all_condition: 0.10
-    condition_route: 0.0
-    condition_only: 0.0
     tag: 0.1
     candidate_source: 0.3
+    nl_all: 0.0
     nl: {long_names: 0.3, long_no_names: 0.3, short_vibes: 0.3, nl2: 0.3, nl3: 0.3}
 data:
   resolution: [256, 256]
@@ -50,6 +49,13 @@ data:
   shuffle_buffer: 64
   request_timeout_seconds: 300.0
   no_upscale: true
+  arb:
+    enabled: false
+    base_area: 262144
+    quantum: 32
+    min_short_edge: 256
+    max_aspect_ratio: 4.0
+    min_crop_retention: 0.8
   transparent_background:
     enabled: false
     trigger_tag: transparent_background
@@ -73,13 +79,12 @@ optim:
   peak_lrs: {xut_cmuon: 5.0e-5, xut_adamw: 3.0e-5, latent_io_adamw: 2.0e-4, connector_adamw: 2.0e-4}
 runtime:
   seed: 42
-  precision: fp16
+  precision: bf16
   ddp_bucket_view: true
   log_every_steps: 10
-  save_every_steps: 1000
-  keep_last_checkpoints: 3
-  keep_milestone_every: 2000
-  sample_every_steps: 1000
+  save_every_steps: 100
+  keep_last_checkpoints: 5
+  sample_every_steps: 500
   sample_count: 6
   sample_steps: 24
   sample_cfg: 3.0

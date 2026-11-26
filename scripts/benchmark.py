@@ -77,7 +77,7 @@ def main() -> None:
         cfg = batch_overrides(cfg, args.micro_batch_size, args.grad_accum_steps, world)
         paths = cached_tars([root / p for p in args.cache], cfg.runtime.seed, args.max_tars)
         print(json.dumps({'event': 'prepare', 'rank': rank, 'micro': cfg.optim.micro_batch_size,
-                          'accum': cfg.optim.grad_accum_steps, 'compile': cfg.model.xut.compile,
+                          'accum': cfg.optim.grad_accum_steps, 'compile': cfg.model.xut.compile, 'precision': cfg.runtime.precision,
                           'tars': len(paths)}), flush=True)
         loader = make_loader(cfg, root, rank, world, paths)
         batches = list(islice(loader, cfg.optim.grad_accum_steps))
@@ -107,7 +107,7 @@ def main() -> None:
             torch.cuda.synchronize(device)
             wall = perf_counter() - begin
             if not result.applied:
-                raise FloatingPointError(f'FP16 scaler skipped timed optimizer update {step}')
+                raise FloatingPointError(f'{cfg.runtime.precision.upper()} skipped timed optimizer update {step}')
             durations = stage_seconds(result)
             walls.append(wall)
             totals = [a + b for a, b in zip(totals, durations, strict=True)]
