@@ -14,12 +14,15 @@ from .config import OptimConfig
 _GROUPS = ('xut_cmuon', 'xut_adamw', 'latent_io_adamw', 'connector_adamw')
 _BLOCK = re.compile(r'model\.(?:backbone\.(?:enc|dec)_blocks\.\d+\.\d+|(?:prev|post)_tread_trns\.blocks\.\d+)\.(.+)\.weight')
 _COUNTS = {'attn.qkv': 3, 'attn.out': 1, 'xattn.q': 1, 'xattn.kv': 2, 'xattn.out': 1, 'mlp.w12': 2, 'mlp.w3': 1}
+_SHARED_MOD_PREFIXES = ('model.time_emb.', 'model.addon_info_embs_proj.', 'model.shared_adaln_')
+_SHARED_MOD_LR_SCALE = 1.0 / 20.0
 
 
 class Group(TypedDict):
     name: str
     params: list[nn.Parameter]
     chunks: list[int]
+    lr_scales: list[float]
     lr: float
     momentum: float
     weight_decay: float
@@ -59,7 +62,7 @@ def ns4(matrices: torch.Tensor) -> torch.Tensor:
 
 class HybridCMuon(Optimizer):
     def __init__(self, dit: nn.Module, connector: nn.Module, config: OptimConfig) -> None:
-        groups: dict[str, Group] = {name: Group(name=name, params=[], chunks=[], lr=getattr(config.peak_lrs, name),
+        groups: dict[str, Group] = {name: Group(name=name, params=[], chunks=[], lr_scales=[], lr=getattr(config.peak_lrs, name),
                                                momentum=config.cmuon_momentum, weight_decay=config.weight_decay,
                                                betas=config.betas, eps=config.eps) for name in _GROUPS}
         for name, p in dit.named_parameters():
@@ -69,7 +72,9 @@ class HybridCMuon(Optimizer):
                 raise ValueError(f'Invalid CMuon matrix/chunk shape: {name}')
             groups[route]['params'].append(p)
             groups[route]['chunks'].append(count)
+            groups[route]['lr_scales'].append(_SHARED_MOD_LR_SCALE if name.startswith(_SHARED_MOD_PREFIXES) else 1.0)
         groups['connector_adamw']['params'].extend(connector.parameters())
+        groups['connector_adamw']['lr_scales'].extend(1.0 for _ in connector.parameters())
         if any(not group['params'] for group in groups.values()):
             raise ValueError('Expected XUT CMuon, XUT AdamW, latent I/O AdamW and connector AdamW groups')
         if any(p.dtype != torch.float32 for group in groups.values() for p in group['params']):
@@ -83,12 +88,9 @@ class HybridCMuon(Optimizer):
         self.by_shape = dict(by_shape)
 
     def _adamw(self, group: Group) -> None:
-        params: list[torch.Tensor] = []
-        grads: list[torch.Tensor] = []
-        avgs: list[torch.Tensor] = []
-        sqs: list[torch.Tensor] = []
-        steps: list[torch.Tensor] = []
-        for p in group['params']:
+        buckets: defaultdict[float, tuple[list[torch.Tensor], list[torch.Tensor], list[torch.Tensor], list[torch.Tensor], list[torch.Tensor]]] = defaultdict(lambda: ([], [], [], [], []))
+        scales = group.get('lr_scales') or [1.0] * len(group['params'])
+        for p, lr_scale in zip(group['params'], scales, strict=True):
             if p.grad is None:
                 continue
             if p.grad.is_sparse:
@@ -98,14 +100,15 @@ class HybridCMuon(Optimizer):
                 state['step'] = torch.zeros((), dtype=torch.float32, device='cpu')
                 state['exp_avg'] = torch.zeros_like(p)
                 state['exp_avg_sq'] = torch.zeros_like(p)
+            params, grads, avgs, sqs, steps = buckets[float(lr_scale)]
             params.append(p)
             grads.append(p.grad)
             avgs.append(state['exp_avg'])
             sqs.append(state['exp_avg_sq'])
             steps.append(state['step'])
-        if params:
+        for lr_scale, (params, grads, avgs, sqs, steps) in buckets.items():
             _functional.adamw(params, grads, avgs, sqs, [], steps, foreach=True, fused=False, amsgrad=False,
-                              beta1=group['betas'][0], beta2=group['betas'][1], lr=group['lr'],
+                              beta1=group['betas'][0], beta2=group['betas'][1], lr=group['lr'] * lr_scale,
                               weight_decay=group['weight_decay'], eps=group['eps'], maximize=False)
 
     def _cmuon(self, group: Group) -> None:

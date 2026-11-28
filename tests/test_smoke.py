@@ -676,6 +676,8 @@ def test_train_step_isolation_and_checkpoint(tmp_path: Path) -> None:
     model.train()
     optimizer = HybridCMuon(model.dit, model.connector, config.optim)
     assert cmuon_chunks('model.shared_adaln_ffw.3.weight') == 0
+    xut_adamw_group = next(g for g in optimizer.param_groups if g['name'] == 'xut_adamw')
+    assert set(xut_adamw_group['lr_scales']) == {1.0, 0.05}
     prediction = model(states, latent, t, (2, 4), pos, aspect, None)
     prediction.float().square().mean().backward()
     for param in model.parameters():
