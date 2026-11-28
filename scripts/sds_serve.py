@@ -8,6 +8,7 @@ from concurrent.futures import CancelledError, Future, ThreadPoolExecutor
 from dataclasses import dataclass
 import fcntl
 from functools import partial
+import hashlib
 import json
 import os
 from pathlib import Path, PurePosixPath
@@ -33,6 +34,8 @@ from sakuradatasetservice.service_protocol import (MAX_SERVICE_FRAME_BYTES, SERV
 
 SOURCES = {'artist_seven_sources': 1, 'character_seven_sources': 1,
            'artist_50_100_seven_sources': 2, 'character_50_100_seven_sources': 2}
+FULL_PASSES = 3
+COOLDOWN_STRIDE = 4
 CACHE_MARKER = '.sakuradatasetservice-manifest.json'
 PARTIAL = re.compile(r'(.+\.tar)\.partial(?:\.assembling|\.range-[^/]+)?\Z')
 ACK_COMPACT_INTERVAL = 2000
@@ -236,10 +239,70 @@ def mix_groups(records: Mapping[str, ShardRecord], eligible: frozenset[str] | No
     return tuple((SOURCES[folder.split('/', 1)[0]], paths) for folder, paths in sorted(groups.items()))
 
 
-def cycle_paths(groups: tuple[tuple[int, list[str]], ...], seed: int, cycle: int) -> list[str]:
-    rng = random.Random(f'sds-mix-v1:{seed}:{cycle}')
-    paths = [path for quota, group in groups for path in rng.sample(group, min(quota, len(group)))]
-    rng.shuffle(paths)
+def _folder_deck(group: list[str], first: list[str], folder: str, seed: int, pass_index: int) -> list[str]:
+    if len(group) == 1:
+        return group
+    first_set = set(first)
+    rest = [path for path in group if path not in first_set]
+    random.Random(f'sds-rr-v2:{seed}:{folder}:0').shuffle(rest)
+    deck = [*first, *rest]
+    for epoch in range(1, pass_index + 1):
+        prev_tail = deck[-1]
+        rng = random.Random(f'sds-rr-v2:{seed}:{folder}:{epoch}')
+        head = rng.choice([path for path in group if path != prev_tail])
+        tail = [path for path in group if path != head]
+        rng.shuffle(tail)
+        deck = [head, *tail]
+    return deck
+
+
+def _folder_slice(group: list[str], first: list[str], folder: str, seed: int, start: int, count: int) -> list[str]:
+    n = len(group)
+    if n == 1:
+        return [group[0]] * count
+    out: list[str] = []
+    cached_ep = -1
+    deck: list[str] = []
+    for idx in range(start, start + count):
+        ep, pos = divmod(idx, n)
+        if ep != cached_ep:
+            deck = _folder_deck(group, first, folder, seed, ep)
+            cached_ep = ep
+        out.append(deck[pos])
+    return out
+
+
+def cycle_paths(groups: tuple[tuple[int, list[str]], ...], seed: int, cycle: int, *,
+                full_passes: int = FULL_PASSES, cooldown: int = COOLDOWN_STRIDE) -> list[str]:
+    if type(cycle) is not int or cycle < 0:
+        raise DataServiceError('invalid mixed queue cycle')
+    rng0 = random.Random(f'sds-mix-v1:{seed}:0')
+    first_picks = [rng0.sample(group, min(quota, len(group))) for quota, group in groups]
+    if cycle == 0:
+        paths = [path for picked in first_picks for path in picked]
+        rng0.shuffle(paths)
+        return paths
+    paths = []
+    for (quota, group), first in zip(groups, first_picks):
+        n = len(group)
+        k = min(quota, n)
+        folder = PurePosixPath(group[0]).parent.as_posix()
+        warmup = (full_passes * n + k - 1) // k
+        if cycle < warmup:
+            turn = cycle
+        else:
+            rel = cycle - warmup
+            phase = int.from_bytes(hashlib.blake2b(f'{seed}:{folder}'.encode(), digest_size=8).digest(), 'little') % cooldown
+            if rel % cooldown != phase:
+                continue
+            turn = warmup + rel // cooldown
+        paths.extend(_folder_slice(group, first, folder, seed, turn * k, k))
+    if not paths and groups:
+        (quota, group), first = groups[cycle % len(groups)], first_picks[cycle % len(groups)]
+        k = min(quota, len(group))
+        folder = PurePosixPath(group[0]).parent.as_posix()
+        paths.extend(_folder_slice(group, first, folder, seed, cycle * k, k))
+    random.Random(f'sds-mix-v2:{seed}:{cycle}').shuffle(paths)
     return paths
 
 

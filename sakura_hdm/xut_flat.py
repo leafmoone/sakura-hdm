@@ -299,12 +299,16 @@ class FlatCore(nn.Module):
         x = img.new_empty((b * n_img + txt.shape[0], dim), dtype=torch.float32).index_copy_(0, img_idx, img.flatten(0, 1).float())
         x.index_copy_(0, layout.text_indices, txt.float())
         pos = pos_map.new_zeros((x.shape[0], 2), dtype=torch.float32).index_copy_(0, img_idx, pos_map.float().flatten(0, 1))
+        total_blocks = len(self.prev_tread_trns.blocks) + sum(len(g) for g in self.backbone.enc_blocks) + sum(len(g) for g in self.backbone.dec_blocks) + len(self.post_tread_trns.blocks)
+        inv_depth = 1.0 / max(total_blocks, 1)
         with torch.autocast(device_type, enabled=False):
             time = self.time_emb(t.float()) + self.addon_info_embs_proj(aspect[:, None].float())
             packed_parts: list[torch.Tensor] = []
             for module in (self.shared_adaln_attn, self.shared_adaln_xattn, self.shared_adaln_ffw):
-                scale, shift, gate = module(time).chunk(3, dim=-1)
-                packed_parts.extend((scale + 1.0, shift, gate + 1.0))
+                raw = module(time)
+                raw = raw * inv_depth + raw.detach() * (1.0 - inv_depth)
+                scale, shift, gate = raw.chunk(3, dim=-1)
+                packed_parts.extend((scale.clamp(-12.0, 12.0) + 1.0, shift.clamp(-12.5, 12.5), gate.clamp(-2.0, 2.55) + 1.0))
             packed = torch.cat(packed_parts, dim=-1)
             mods = expand_modulations(packed, layout.sample_ids, compute_dtype)
         x = self.prev_tread_trns(x, pos, layout, mods)

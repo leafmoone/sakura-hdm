@@ -68,7 +68,7 @@ optim:
   global_batch_size: 1056
   micro_batch_size: 48
   grad_accum_steps: 11
-  max_steps: 32000
+  max_steps: 60000
   warmup_steps: 1000
   min_lr_ratio: 0.01
   grad_clip: 1.0
@@ -88,5 +88,5 @@ runtime:
   sample_count: 6
   sample_steps: 24
   sample_cfg: 3.0
-  swanlab_mode: offline
+  swanlab_mode: online
   swanlab_project: mobile-sakurahdm

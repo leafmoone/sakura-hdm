@@ -13,7 +13,6 @@ from .config import OptimConfig
 
 _GROUPS = ('xut_cmuon', 'xut_adamw', 'latent_io_adamw', 'connector_adamw')
 _BLOCK = re.compile(r'model\.(?:backbone\.(?:enc|dec)_blocks\.\d+\.\d+|(?:prev|post)_tread_trns\.blocks\.\d+)\.(.+)\.weight')
-_ADALN = re.compile(r'model\.shared_adaln_(?:attn|xattn|ffw)\.3\.weight')
 _COUNTS = {'attn.qkv': 3, 'attn.out': 1, 'xattn.q': 1, 'xattn.kv': 2, 'xattn.out': 1, 'mlp.w12': 2, 'mlp.w3': 1}
 
 
@@ -37,27 +36,25 @@ class Chunk:
 
 def cmuon_chunks(name: str) -> int:
     block = _BLOCK.fullmatch(name)
-    if block is not None:
-        return _COUNTS.get(block[1], 0)
-    return 3 if _ADALN.fullmatch(name) else 0
+    return _COUNTS.get(block[1], 0) if block is not None else 0
 
 
 def ns4(matrices: torch.Tensor) -> torch.Tensor:
     a, b, c = 3.4445, -4.7750, 2.0315
     transpose = matrices.shape[-2] > matrices.shape[-1]
-    x = matrices.to(torch.bfloat16)
+    x = matrices.float()
     if transpose:
         x = x.transpose(-1, -2)
     norm = torch.linalg.vector_norm(x, dim=(-2, -1), keepdim=True)
-    x = x / norm.clamp_min(1e-7)
+    x = x / (norm * 1.01 + 1e-12)
     for _ in range(4):
         gram = torch.bmm(x, x.transpose(-1, -2))
         poly = torch.baddbmm(gram, gram, gram, beta=b, alpha=c)
         x = torch.baddbmm(x, poly, x, beta=a)
     if transpose:
         x = x.transpose(-1, -2)
-    valid = norm.isfinite() & x.isfinite().all(dim=(-2, -1), keepdim=True)
-    return torch.where(valid, x, 0)
+    valid = (norm > 0) & norm.isfinite() & x.isfinite().all(dim=(-2, -1), keepdim=True) & (x.abs().amax(dim=(-2, -1), keepdim=True) <= 2.0)
+    return torch.where(valid, x, 0.0)
 
 
 class HybridCMuon(Optimizer):
@@ -120,13 +117,12 @@ class HybridCMuon(Optimizer):
                 raise ValueError('CMuon requires dense gradients')
             state = self.state[p]
             if 'momentum_buffer' not in state:
-                state['momentum_buffer'] = torch.zeros_like(p, dtype=torch.bfloat16)
-            # Optimizer.load_state_dict casts floating buffers to parameter dtype.
-            buf = state['momentum_buffer'] = state['momentum_buffer'].to(torch.bfloat16)
-            buf.lerp_(p.grad.to(torch.bfloat16), 1 - mu)
+                state['momentum_buffer'] = torch.zeros_like(p)
+            buf = state['momentum_buffer'] = state['momentum_buffer'].float()
+            buf.lerp_(p.grad.float(), 1 - mu)
             p.mul_(1 - lr * wd)
         for (rows, cols), chunks in self.by_shape.items():
-            # Bound temporary BF16 workspaces independently of model depth.
+            # Bound temporary FP32 workspaces independently of model depth.
             batch = max(1, min(16, 16_000_000 // (rows * cols)))
             active = [chunk for chunk in chunks if chunk.param.grad is not None]
             for start in range(0, len(active), batch):
@@ -135,7 +131,7 @@ class HybridCMuon(Optimizer):
                 for chunk in current:
                     sl = slice(chunk.start, chunk.start + chunk.rows)
                     buf = self.state[chunk.param]['momentum_buffer'][sl]
-                    directions.append(chunk.param.grad[sl].to(torch.bfloat16).lerp_(buf, mu))
+                    directions.append(chunk.param.grad[sl].float().lerp(buf, mu))
                 orthogonal = ns4(torch.stack(directions))
                 alpha = -lr * 0.2 * math.sqrt(max(rows, cols))
                 for chunk, patch in zip(current, orthogonal.unbind(), strict=True):

@@ -20,7 +20,7 @@ import torch
 from sakura_hdm.config import TrainConfig, load_train_config
 from sakura_hdm.data import arb_buckets, make_cropped_pos, pack_sequences, pad_sequences, read_rows, render_prompt, shifted_crop
 from sakura_hdm.text_encoder import FrozenQwenTextEncoder
-from sakura_hdm.optim import HybridCMuon
+from sakura_hdm.optim import HybridCMuon, cmuon_chunks, ns4
 from sakura_hdm.xut_flat import (FlatXUDiT, expand_modulations, gated_residual, powlu_mul,
                                  transfer_tensor, transfer_widened_weights)
 from scripts import redeploy
@@ -675,6 +675,7 @@ def test_train_step_isolation_and_checkpoint(tmp_path: Path) -> None:
 
     model.train()
     optimizer = HybridCMuon(model.dit, model.connector, config.optim)
+    assert cmuon_chunks('model.shared_adaln_ffw.3.weight') == 0
     prediction = model(states, latent, t, (2, 4), pos, aspect, None)
     prediction.float().square().mean().backward()
     for param in model.parameters():
@@ -698,3 +699,61 @@ def test_train_step_isolation_and_checkpoint(tmp_path: Path) -> None:
     assert len(resumed_opt.state) == len(optimizer.state)
     for actual, expected in zip(resumed.parameters(), model.parameters(), strict=True):
         torch.testing.assert_close(actual, expected)
+
+
+def test_ns4_heavy_tailed_rank1_stability() -> None:
+    torch.manual_seed(0)
+    u = torch.randn(16, 128, 1).pow(9)
+    v = torch.randn(16, 1, 512).pow(9)
+    scales = (1e-4 * (1.5 ** torch.arange(16))).view(16, 1, 1)
+    out = ns4((u @ v) * scales)
+    assert out.dtype == torch.float32
+    assert torch.isfinite(out).all()
+    assert float(out.norm(dim=(-2, -1)).max()) <= 1.2
+    assert float(out.abs().max()) <= 1.2
+    zeros = ns4(torch.zeros(2, 64, 64))
+    assert torch.count_nonzero(zeros) == 0
+
+
+def test_cycle_paths_round_robin_and_cooldown() -> None:
+    pytest.importorskip('fcntl')
+    pytest.importorskip('sakuradatasetservice')
+    from sakuradatasetservice.manifest import ShardRecord  # pyright: ignore[reportMissingImports]
+    from scripts.sds_serve import COOLDOWN_STRIDE, FULL_PASSES, cycle_paths, mix_groups
+
+    shards: list[ShardRecord] = []
+    for i in range(8):
+        shards.append(ShardRecord(path=f'artist_50_100_seven_sources/artist/solo-{i}/1.tar', bytes=1))
+    for i in range(4):
+        for j in (1, 2):
+            shards.append(ShardRecord(path=f'artist_seven_sources/artist/pair-{i}/{j}.tar', bytes=1))
+    for j in (1, 2, 3):
+        shards.append(ShardRecord(path=f'character_seven_sources/character/trio/{j}.tar', bytes=1))
+    groups = mix_groups({s.path: s for s in shards}, None)
+
+    legacy_rng0 = random.Random('sds-mix-v1:42:0')
+    legacy_c0 = [p for quota, g in groups for p in legacy_rng0.sample(g, min(quota, len(g)))]
+    legacy_rng0.shuffle(legacy_c0)
+    assert cycle_paths(groups, 42, 0) == legacy_c0
+
+    cycles = [cycle_paths(groups, 42, c) for c in range(15)]
+    # Pair folders (n=2): 3 full passes = cycles 0..5, zero back-to-back repeat across all active turns.
+    for i in range(4):
+        prefix = f'artist_seven_sources/artist/pair-{i}/'
+        seq = [next(p for p in c if p.startswith(prefix)) for c in cycles if any(p.startswith(prefix) for p in c)]
+        assert len(set(seq[:2])) == 2 and len(set(seq[2:4])) == 2 and len(set(seq[4:6])) == 2
+        assert all(a != b for a, b in zip(seq, seq[1:]))
+    # Trio folder (n=3): 3 full passes = cycles 0..8, each chunk of 3 covers all 3 TARs without back-to-back repeat.
+    trio_seq = [next(p for p in c if '/trio/' in p) for c in cycles if any('/trio/' in p for p in c)]
+    for start in (0, 3, 6):
+        assert len(set(trio_seq[start:start + 3])) == 3
+    assert all(a != b for a, b in zip(trio_seq, trio_seq[1:]))
+    # Singleton folders (n=1): active in cycles 0, 1, 2 (FULL_PASSES=3), then reviewed once per COOLDOWN_STRIDE=4 cycles.
+    for i in range(8):
+        target = f'artist_50_100_seven_sources/artist/solo-{i}/1.tar'
+        active = [c for c, items in enumerate(cycles) if target in items]
+        assert active[:FULL_PASSES] == [0, 1, 2]
+        assert len(active[FULL_PASSES:FULL_PASSES + 3]) == 3
+        assert all(b - a == COOLDOWN_STRIDE for a, b in zip(active[FULL_PASSES + 1:], active[FULL_PASSES + 2:]))
+
+
