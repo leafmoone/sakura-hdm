@@ -14,7 +14,8 @@ from .config import OptimConfig
 _GROUPS = ('xut_cmuon', 'xut_adamw', 'latent_io_adamw', 'connector_adamw')
 _BLOCK = re.compile(r'model\.(?:backbone\.(?:enc|dec)_blocks\.\d+\.\d+|(?:prev|post)_tread_trns\.blocks\.\d+)\.(.+)\.weight')
 _COUNTS = {'attn.qkv': 3, 'attn.out': 1, 'xattn.q': 1, 'xattn.kv': 2, 'xattn.out': 1, 'mlp.w12': 2, 'mlp.w3': 1}
-_SHARED_MOD_PREFIXES = ('model.time_emb.', 'model.addon_info_embs_proj.', 'model.shared_adaln_')
+_FROZEN_SHARED_ADALN_PREFIX = 'model.shared_adaln_'
+_SHARED_MOD_PREFIXES = ('model.time_emb.', 'model.addon_info_embs_proj.')
 _SHARED_MOD_LR_SCALE = 1.0 / 20.0
 
 
@@ -72,7 +73,8 @@ class HybridCMuon(Optimizer):
                 raise ValueError(f'Invalid CMuon matrix/chunk shape: {name}')
             groups[route]['params'].append(p)
             groups[route]['chunks'].append(count)
-            groups[route]['lr_scales'].append(_SHARED_MOD_LR_SCALE if name.startswith(_SHARED_MOD_PREFIXES) else 1.0)
+            scale = 0.0 if name.startswith(_FROZEN_SHARED_ADALN_PREFIX) else _SHARED_MOD_LR_SCALE if name.startswith(_SHARED_MOD_PREFIXES) else 1.0
+            groups[route]['lr_scales'].append(scale)
         groups['connector_adamw']['params'].extend(connector.parameters())
         groups['connector_adamw']['lr_scales'].extend(1.0 for _ in connector.parameters())
         if any(not group['params'] for group in groups.values()):
@@ -91,7 +93,7 @@ class HybridCMuon(Optimizer):
         buckets: defaultdict[float, tuple[list[torch.Tensor], list[torch.Tensor], list[torch.Tensor], list[torch.Tensor], list[torch.Tensor]]] = defaultdict(lambda: ([], [], [], [], []))
         scales = group.get('lr_scales') or [1.0] * len(group['params'])
         for p, lr_scale in zip(group['params'], scales, strict=True):
-            if p.grad is None:
+            if p.grad is None or lr_scale <= 0.0:
                 continue
             if p.grad.is_sparse:
                 raise ValueError('Hybrid AdamW requires dense gradients')
