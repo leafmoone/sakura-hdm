@@ -677,14 +677,21 @@ def test_train_step_isolation_and_checkpoint(tmp_path: Path) -> None:
     optimizer = HybridCMuon(model.dit, model.connector, config.optim)
     assert cmuon_chunks('model.shared_adaln_ffw.3.weight') == 0
     xut_adamw_group = next(g for g in optimizer.param_groups if g['name'] == 'xut_adamw')
-    assert set(xut_adamw_group['lr_scales']) == {1.0, 0.05, 0.0}
+    assert set(xut_adamw_group['lr_scales']) == {1.0, 0.05}
     prediction = model(states, latent, t, (2, 4), pos, aspect, None)
     prediction.float().square().mean().backward()
     for param in model.parameters():
         assert param.grad is not None and torch.isfinite(param.grad).all()
     before = model.dit.model.backbone.enc_blocks[0][0].attn.qkv.weight.detach().clone()
+    adaln_w = model.dit.model.shared_adaln_ffw[3].weight
+    torch.manual_seed(123)
+    adaln_w.data.normal_(0.0, 0.2)
+    adaln_before = adaln_w.detach().clone()
+    adaln_row_norms = adaln_before.norm(dim=-1)
     optimizer.step()
     assert not torch.equal(before, model.dit.model.backbone.enc_blocks[0][0].attn.qkv.weight)
+    assert not torch.equal(adaln_before, adaln_w)
+    torch.testing.assert_close(adaln_w.norm(dim=-1), adaln_row_norms, rtol=1e-5, atol=1e-6)
     assert len(optimizer.param_groups) == 4
     state = TrainerState(step=4, optimizer=optimizer.state_dict(), scaler={}, rng=[], reservoir=['test'],
                          reservoir_seen=1, reservoir_rng=random.Random(42).getstate())

@@ -14,8 +14,7 @@ from .config import OptimConfig
 _GROUPS = ('xut_cmuon', 'xut_adamw', 'latent_io_adamw', 'connector_adamw')
 _BLOCK = re.compile(r'model\.(?:backbone\.(?:enc|dec)_blocks\.\d+\.\d+|(?:prev|post)_tread_trns\.blocks\.\d+)\.(.+)\.weight')
 _COUNTS = {'attn.qkv': 3, 'attn.out': 1, 'xattn.q': 1, 'xattn.kv': 2, 'xattn.out': 1, 'mlp.w12': 2, 'mlp.w3': 1}
-_FROZEN_SHARED_ADALN_PREFIX = 'model.shared_adaln_'
-_SHARED_MOD_PREFIXES = ('model.time_emb.', 'model.addon_info_embs_proj.')
+_SHARED_MOD_PREFIXES = ('model.time_emb.', 'model.addon_info_embs_proj.', 'model.shared_adaln_')
 _SHARED_MOD_LR_SCALE = 1.0 / 20.0
 
 
@@ -73,8 +72,7 @@ class HybridCMuon(Optimizer):
                 raise ValueError(f'Invalid CMuon matrix/chunk shape: {name}')
             groups[route]['params'].append(p)
             groups[route]['chunks'].append(count)
-            scale = 0.0 if name.startswith(_FROZEN_SHARED_ADALN_PREFIX) else _SHARED_MOD_LR_SCALE if name.startswith(_SHARED_MOD_PREFIXES) else 1.0
-            groups[route]['lr_scales'].append(scale)
+            groups[route]['lr_scales'].append(_SHARED_MOD_LR_SCALE if name.startswith(_SHARED_MOD_PREFIXES) else 1.0)
         groups['connector_adamw']['params'].extend(connector.parameters())
         groups['connector_adamw']['lr_scales'].extend(1.0 for _ in connector.parameters())
         if any(not group['params'] for group in groups.values()):
@@ -102,6 +100,8 @@ class HybridCMuon(Optimizer):
                 state['step'] = torch.zeros((), dtype=torch.float32, device='cpu')
                 state['exp_avg'] = torch.zeros_like(p)
                 state['exp_avg_sq'] = torch.zeros_like(p)
+            if lr_scale < 1.0 and 'row_gain' not in state:
+                state['row_gain'] = p.detach().float().norm(dim=-1, keepdim=True) if p.ndim >= 2 else p.detach().float().clone()
             params, grads, avgs, sqs, steps = buckets[float(lr_scale)]
             params.append(p)
             grads.append(p.grad)
@@ -109,9 +109,17 @@ class HybridCMuon(Optimizer):
             sqs.append(state['exp_avg_sq'])
             steps.append(state['step'])
         for lr_scale, (params, grads, avgs, sqs, steps) in buckets.items():
+            wd = 0.0 if lr_scale < 1.0 else group['weight_decay']
             _functional.adamw(params, grads, avgs, sqs, [], steps, foreach=True, fused=False, amsgrad=False,
                               beta1=group['betas'][0], beta2=group['betas'][1], lr=group['lr'] * lr_scale,
-                              weight_decay=group['weight_decay'], eps=group['eps'], maximize=False)
+                              weight_decay=wd, eps=group['eps'], maximize=False)
+            if lr_scale < 1.0:
+                for p in params:
+                    gain = self.state[p]['row_gain'].to(device=p.device, dtype=p.dtype)
+                    if p.ndim >= 2:
+                        p.mul_(gain / p.norm(dim=-1, keepdim=True).clamp_min(1e-12))
+                    else:
+                        p.copy_(gain)
 
     def _cmuon(self, group: Group) -> None:
         mu, lr, wd = group['momentum'], group['lr'], group['weight_decay']
