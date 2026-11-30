@@ -9,6 +9,7 @@ import random
 import tarfile
 import threading
 from typing import TYPE_CHECKING
+from unittest.mock import patch
 
 import yaml
 
@@ -20,7 +21,7 @@ import torch
 from sakura_hdm.config import TrainConfig, load_train_config
 from sakura_hdm.data import arb_buckets, make_cropped_pos, pack_sequences, pad_sequences, read_rows, render_prompt, shifted_crop
 from sakura_hdm.text_encoder import FrozenQwenTextEncoder
-from sakura_hdm.optim import HybridCMuon, cmuon_chunks, ns4
+from sakura_hdm.optim import HybridCMuon, _anchor_block, _mod_blocks, _mod_block_step, cmuon_chunks, ns4
 from sakura_hdm.xut_flat import (FlatXUDiT, expand_modulations, gated_residual, powlu_mul,
                                  transfer_tensor, transfer_widened_weights)
 from scripts import redeploy
@@ -678,23 +679,24 @@ def test_train_step_isolation_and_checkpoint(tmp_path: Path) -> None:
     assert cmuon_chunks('model.shared_adaln_ffw.3.weight') == 0
     xut_adamw_group = next(g for g in optimizer.param_groups if g['name'] == 'xut_adamw')
     assert set(xut_adamw_group['lr_scales']) == {1.0, 0.05}
+    adaln_w = model.dit.model.shared_adaln_ffw[3].weight
+    with torch.no_grad():
+        adaln_w.normal_(0.0, 0.2)
     prediction = model(states, latent, t, (2, 4), pos, aspect, None)
     prediction.float().square().mean().backward()
     for param in model.parameters():
         assert param.grad is not None and torch.isfinite(param.grad).all()
     before = model.dit.model.backbone.enc_blocks[0][0].attn.qkv.weight.detach().clone()
-    adaln_w = model.dit.model.shared_adaln_ffw[3].weight
-    torch.manual_seed(123)
-    adaln_w.data.normal_(0.0, 0.2)
     adaln_before = adaln_w.detach().clone()
     adaln_row_norms = adaln_before.norm(dim=-1)
     optimizer.step()
     assert not torch.equal(before, model.dit.model.backbone.enc_blocks[0][0].attn.qkv.weight)
     assert not torch.equal(adaln_before, adaln_w)
     torch.testing.assert_close(adaln_w.norm(dim=-1), adaln_row_norms, rtol=1e-5, atol=1e-6)
-    adaln_st = optimizer.state[adaln_w]
-    assert 'dc_dir' in adaln_st and 'dc_coeff' in adaln_st and 'orth_gain' in adaln_st
-    torch.testing.assert_close(adaln_w @ adaln_st['dc_dir'].T, adaln_st['dc_coeff'], rtol=1e-5, atol=1e-6)
+    anchors = optimizer.state[adaln_w]['mod_blocks']
+    assert [a[0].shape[-1] for a in anchors] == [51, 13]  # small model, not just production width
+    for w, (u, c, _, _) in zip(_mod_blocks(adaln_w, False), anchors, strict=True):
+        torch.testing.assert_close((w * u).sum((-2, -1), keepdim=True), c, rtol=1e-5, atol=1e-6)
     assert len(optimizer.param_groups) == 4
     state = TrainerState(step=4, optimizer=optimizer.state_dict(), scaler={}, rng=[], reservoir=['test'],
                          reservoir_seen=1, reservoir_rng=random.Random(42).getstate())
@@ -711,6 +713,51 @@ def test_train_step_isolation_and_checkpoint(tmp_path: Path) -> None:
     assert len(resumed_opt.state) == len(optimizer.state)
     for actual, expected in zip(resumed.parameters(), model.parameters(), strict=True):
         torch.testing.assert_close(actual, expected)
+    resumed_w = resumed.dit.model.shared_adaln_ffw[3].weight
+    optimizer.zero_grad(set_to_none=True)
+    resumed_w.grad = torch.randn_like(adaln_w)
+    adaln_w.grad = resumed_w.grad.clone()
+    optimizer.step()
+    with patch('sakura_hdm.optim._shared_mod_means', side_effect=AssertionError('resume recalibrated')):
+        resumed_opt.step()
+    torch.testing.assert_close(resumed_w, adaln_w, rtol=0, atol=0)
+
+
+@pytest.mark.parametrize('width,time', [(1280, True), (1280, False), (5120, False)])
+@torch.no_grad()
+def test_modulation_widened_tangent_and_zero_tail(width: int, time: bool) -> None:
+    cols = torch.arange(width).reshape(1, -1)
+    old_ids, new_ids = _mod_blocks(cols, time)
+    halves = 2 if time else 1
+    expected = cols % (width // halves) < (1024 if width == 1280 else 4096) // halves
+    torch.testing.assert_close(old_ids.flatten(), cols[expected])
+    torch.testing.assert_close(new_ids.flatten(), cols[~expected])
+    w = torch.zeros(3, width)
+    old, tail = _mod_blocks(w, time)
+    old[0, 0, 0], old[0, 0, 1], tail[1, 0, 2] = 0.5, 0.75, 1e-14
+    for blk in (old, tail):
+        mean = torch.zeros_like(blk[:1]); mean[0, 0, 0] = 1.
+        anchor = _anchor_block(blk, mean, w.norm(dim=1)[:, None, None], width)
+        u, c, r, ball = anchor
+        grad = torch.zeros_like(blk); m = torch.zeros_like(blk); v = torch.zeros_like(blk)
+        # Pure DC / sphere-radial gradient, and legacy normal first moment.
+        grad[:, 0, 0] = 2.; m[:, 0, 0] = 3.
+        if blk is old:
+            grad[0, 0, 1] = 4.; m[0, 0, 1] = 5.
+        initial = blk.clone()
+        def step() -> None:
+            _mod_block_step(blk, grad, m, v, anchor, (0.9, 0.999), 0.01, 1., 1e-8, transport_legacy=True)
+        step()
+        torch.testing.assert_close(blk, initial, rtol=0, atol=0)
+        assert m.count_nonzero() == v.count_nonzero() == 0
+        grad.zero_(); grad[:, 0, 3] = 3.
+        step(); step()
+        torch.testing.assert_close((blk * u).sum((-2, -1), keepdim=True), c)
+        ac_norm = (blk - c * u).norm(dim=(-2, -1), keepdim=True)
+        torch.testing.assert_close(ac_norm[~ball], r[~ball])
+        radial_m = (m * (blk - c * u)).sum((-2, -1), keepdim=True)
+        torch.testing.assert_close(radial_m[~ball], torch.zeros_like(radial_m[~ball]), atol=1e-7, rtol=0)
+        assert (ac_norm[ball] > 0).all() and (ac_norm[ball] <= r[ball] + 1e-7).all()
 
 
 def test_ns4_heavy_tailed_rank1_stability() -> None:

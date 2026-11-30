@@ -7,7 +7,6 @@ from typing import TypedDict, cast
 
 import torch
 from torch import nn
-from torch.nn import functional as F
 from torch.optim import Optimizer, _functional
 
 from .config import OptimConfig
@@ -61,48 +60,103 @@ def ns4(matrices: torch.Tensor) -> torch.Tensor:
     return torch.where(valid, x, 0.0)
 
 
-def _mod_col_slices(cols: int) -> tuple[slice, ...]:
-    if cols == 1280:
-        return (slice(0, 1024), slice(1024, 1280))
-    if cols == 5120:
-        return (slice(0, 4096), slice(4096, 5120))
-    return (slice(0, cols),)
+# Optimizer state only: inference and the model checkpoint layout do not change.
+_ZERO_AC_BUDGET = 0.05
 
 
-@torch.no_grad()
-def _shared_mod_dc_dirs(dit: nn.Module) -> dict[nn.Parameter, torch.Tensor]:
-    model = getattr(dit, 'model', dit)
-    time_emb = getattr(model, 'time_emb', None)
-    addon = getattr(model, 'addon_info_embs_proj', None)
-    if time_emb is None or addon is None:
-        return {}
-    ref = time_emb.proj[0].weight
-    t_grid = torch.linspace(0.01, 0.99, 64, device=ref.device, dtype=torch.float32)
-    aspect_grid = torch.ones(64, 1, device=ref.device, dtype=ref.dtype)
-    phase = (1000.0 * t_grid[:, None]) * time_emb.freqs.float()
-    in_t0 = torch.cat((phase.cos(), phase.sin()), dim=-1)
-    u_t0 = in_t0.mean(dim=0, keepdim=True).cpu()
-    in_a2 = F.mish(addon[0](aspect_grid)).float()
-    u_a2 = in_a2.mean(dim=0, keepdim=True).cpu()
-    te = time_emb(t_grid).to(ref.dtype) + addon(aspect_grid)
-    raw: dict[nn.Parameter, torch.Tensor] = {
-        time_emb.proj[0].weight: u_t0,
-        addon[2].weight: u_a2,
-    }
-    for aln in ('attn', 'xattn', 'ffw'):
-        mod = getattr(model, f'shared_adaln_{aln}', None)
-        if mod is not None:
-            h0 = mod[0](te)
-            h2 = mod[2](mod[1](h0))
-            raw[mod[1].weight] = h0.float().mean(dim=0, keepdim=True).cpu()
-            raw[mod[3].weight] = h2.float().mean(dim=0, keepdim=True).cpu()
-    dirs: dict[nn.Parameter, torch.Tensor] = {}
-    for p, vec in raw.items():
-        normed = torch.zeros_like(vec)
-        for sl in _mod_col_slices(vec.shape[-1]):
-            normed[:, sl] = F.normalize(vec[:, sl], dim=-1)
-        dirs[p] = normed
-    return dirs
+def _mod_blocks(x: torch.Tensor, time_features: bool, widths: tuple[int, ...] = ()) -> tuple[torch.Tensor, ...]:
+    # Preserve the old four fifths in each Fourier half (one segment elsewhere).
+    view = x.unflatten(-1, (2 if time_features else 1, -1))
+    width = view.shape[-1]
+    old = 4 * width // 5
+    return view.split(widths or ((old, width - old) if old else (width,)), dim=-1)
+
+
+def _dot(x: torch.Tensor, y: torch.Tensor) -> torch.Tensor:
+    return (x * y).sum(dim=(-2, -1), keepdim=True)
+
+
+def _norm(x: torch.Tensor) -> torch.Tensor:
+    return torch.linalg.vector_norm(x, dim=(-2, -1), keepdim=True)
+
+
+def _unit(x: torch.Tensor, norm: torch.Tensor) -> torch.Tensor:
+    return x / torch.where(norm > 0, norm, 1.0)
+
+
+def _anchor_block(w: torch.Tensor, mean: torch.Tensor, row_norm: torch.Tensor,
+                  width: int) -> tuple[torch.Tensor, ...]:
+    u = _unit(mean, _norm(mean))
+    c = _dot(w, u)
+    r = _norm(w - c * u)
+    # A sphere of radius zero is a point. Give numerically degenerate AC rows
+    # a *ball*, not a minimum norm: no noise injection, but room to learn.
+    ball = r <= 1e-12 + 8 * torch.finfo(w.dtype).eps * row_norm
+    fraction = math.sqrt(w.shape[1] * w.shape[2] / width)
+    cap = row_norm.clamp_min(1 / math.sqrt(3)) * (_ZERO_AC_BUDGET * fraction)
+    return u, c, torch.where(ball, cap, r), ball
+
+
+def _mod_block_step(w: torch.Tensor, grad: torch.Tensor, m: torch.Tensor, v: torch.Tensor,
+                    anchor: tuple[torch.Tensor, ...], betas: tuple[float, float],
+                    step_size: float, sqrt_bc2: float, eps: float, transport_legacy: bool) -> None:
+    u, coeff, radius, ball = anchor
+    q = w - _dot(w, u) * u
+    q_norm = _norm(q)
+    radial = _unit(q, q_norm)
+    # load_state_dict can cast bool state to FP32 on load.
+    sphere = ball == 0
+    boundary = q_norm >= radius * (1 - 4 * torch.finfo(w.dtype).eps)
+
+    def tangent(g: torch.Tensor) -> torch.Tensor:
+        ac = g - _dot(g, u) * u
+        component = _dot(ac, radial)
+        # On a ball only remove directions whose *descent* points outwards.
+        normal = torch.where(sphere | (boundary & (component < 0)), component, 0.)
+        out = ac - normal * radial
+        # Otherwise Adam can turn projection roundoff from a purely normal input
+        # into a full-sized update. Compare per row, not to an absolute grad floor.
+        roundoff = 8 * torch.finfo(g.dtype).eps * _norm(g)
+        return torch.where(_norm(out) <= roundoff, 0., out)
+
+    b1, b2 = betas
+    g = tangent(grad)
+    if transport_legacy:
+        m.copy_(tangent(m))  # native moments are already transported at the end of each step
+    m.lerp_(g, 1 - b1)
+    v.mul_(b2).addcmul_(g, g, value=1 - b2)  # diagonal metric, not a tangent vector
+    update = tangent(m / (v.sqrt() / sqrt_bc2 + eps))
+    q.add_(update, alpha=-step_size)
+    n = _norm(q)
+    # For a regular sphere the step starts tangent: ||q + delta|| >= ||q||.
+    # Never normalize a zero/cancelled proposal into a large arbitrary vector.
+    ratio = radius / torch.where(n > 0, n, 1.)
+    q = torch.where(sphere & (n < 0.5 * radius), radial * radius,
+                    q * torch.where(sphere, ratio, ratio.clamp_max(1.)))
+    w.copy_(coeff * u + q)
+    # Store/checkpoint m in the new tangent space, not the one just left.
+    length = _norm(q)
+    radial = _unit(q, length)
+    boundary = length >= radius * (1 - 4 * torch.finfo(w.dtype).eps)
+    m.copy_(tangent(m))
+
+
+def _shared_mod_means(model: nn.Module) -> dict[nn.Parameter, torch.Tensor]:
+    # Fixed calibration distribution; not the instantaneous batch mean.
+    time, addon = model.time_emb, model.addon_info_embs_proj
+    t = torch.linspace(0.01, 0.99, 64, device=time.freqs.device, dtype=torch.float32)
+    aspect = torch.ones_like(t[:, None])
+    phase = (1000.0 * t[:, None]) * time.freqs.float()
+    features = torch.cat((phase.cos(), phase.sin()), dim=-1)
+    aspect_hidden = addon[1](addon[0](aspect))
+    te = time.proj(features) + addon[2](aspect_hidden)
+    means = {time.proj[0].weight: features.mean(0, keepdim=True),
+             addon[2].weight: aspect_hidden.mean(0, keepdim=True)}
+    for mod in (model.shared_adaln_attn, model.shared_adaln_xattn, model.shared_adaln_ffw):
+        h = mod[0](te)
+        means[mod[1].weight] = h.mean(0, keepdim=True)
+        means[mod[3].weight] = mod[2](mod[1](h)).mean(0, keepdim=True)
+    return means
 
 
 class HybridCMuon(Optimizer):
@@ -131,65 +185,63 @@ class HybridCMuon(Optimizer):
             rows, cols = p.shape[0] // count, p.shape[1]
             by_shape[rows, cols].extend(Chunk(p, j * rows, rows) for j in range(count))
         self.by_shape = dict(by_shape)
-        self._dc_dirs = _shared_mod_dc_dirs(dit)
+        self._core = dit.model
+        self._shared = {p for n, p in dit.named_parameters() if n.startswith(_SHARED_MOD_PREFIXES)}
+        self._wide = tuple(p for p in self._shared if p.ndim == 2 and p.shape[1] > 1)
+
+    def _anchor_missing_blocks(self) -> None:
+        # Snapshot all missing anchors together, before any conditioning weights move.
+        with torch.autocast(self._core.time_emb.freqs.device.type, enabled=False):
+            for p, mean in _shared_mod_means(self._core).items():
+                st = self.state[p]
+                if 'mod_blocks' in st:
+                    continue
+                time = p is self._core.time_emb.proj[0].weight
+                row_norm = p.norm(dim=1)[:, None, None]
+                st['mod_blocks'] = tuple(_anchor_block(w, h, row_norm, p.shape[1]) for w, h in
+                                         zip(_mod_blocks(p, time), _mod_blocks(mean, time), strict=True))
+                if 'exp_avg' in st:
+                    st['step'] = int(st['step'])  # legacy non-capturable Adam counters are CPU scalars
+                    st['transport_legacy'] = st['step'] > 0
 
     def _adamw(self, group: Group) -> None:
-        buckets: defaultdict[float, tuple[list[torch.Tensor], list[torch.Tensor], list[torch.Tensor], list[torch.Tensor], list[torch.Tensor]]] = defaultdict(lambda: ([], [], [], [], []))
-        scales = group.get('lr_scales') or [1.0] * len(group['params'])
-        for p, lr_scale in zip(group['params'], scales, strict=True):
+        params, grads, avgs, sqs, steps = [], [], [], [], []
+        if group['name'] == 'xut_adamw' and any('mod_blocks' not in self.state[p] for p in self._wide):
+            self._anchor_missing_blocks()
+        if 'lr_scales' not in group:
+            group['lr_scales'] = [_SHARED_MOD_LR_SCALE if p in self._shared else 1.0 for p in group['params']]
+        for p, lr_scale in zip(group['params'], group['lr_scales'], strict=True):
             if p.grad is None or lr_scale <= 0.0:
                 continue
             if p.grad.is_sparse:
                 raise ValueError('Hybrid AdamW requires dense gradients')
             state = self.state[p]
-            if not state:
-                state['step'] = torch.zeros((), dtype=torch.float32, device='cpu')
+            if p in self._shared and 'mod_blocks' not in state:
+                continue  # these tensors have no trainable tangent direction
+            if 'step' not in state:
+                state['step'] = 0 if p in self._shared else torch.zeros((), dtype=torch.float32, device='cpu')
                 state['exp_avg'] = torch.zeros_like(p)
                 state['exp_avg_sq'] = torch.zeros_like(p)
-            if lr_scale < 1.0:
-                if 'row_gain' not in state:
-                    state['row_gain'] = p.detach().float().norm(dim=-1, keepdim=True) if p.ndim >= 2 else p.detach().float().clone()
-                u_dc = self._dc_dirs.get(p)
-                if u_dc is not None and ('dc_dir' not in state or 'dc_coeff' not in state or 'orth_gain' not in state):
-                    w = p.detach().float()
-                    u = u_dc.to(device=w.device, dtype=torch.float32)
-                    slices = _mod_col_slices(w.shape[-1])
-                    coeffs = [w[:, sl] @ u[:, sl].T for sl in slices]
-                    orths = [(w[:, sl] - c @ u[:, sl]).norm(dim=-1, keepdim=True).clamp_min(1e-12) for sl, c in zip(slices, coeffs)]
-                    state['dc_dir'] = u_dc.clone()
-                    state['dc_coeff'] = torch.cat(coeffs, dim=-1).cpu()
-                    state['orth_gain'] = torch.cat(orths, dim=-1).cpu()
-            params, grads, avgs, sqs, steps = buckets[float(lr_scale)]
+            if p in self._shared:
+                t = state['step'] = state['step'] + 1
+                legacy = state.pop('transport_legacy', False)
+                b1, b2 = group['betas']
+                time = p is self._core.time_emb.proj[0].weight
+                widths = tuple(u.shape[-1] for u, *_ in state['mod_blocks'])
+                blocks = (_mod_blocks(x, time, widths) for x in (p, p.grad, state['exp_avg'], state['exp_avg_sq']))
+                for w, grad, m, v, anchor in zip(*blocks, state['mod_blocks'], strict=True):
+                    _mod_block_step(w, grad, m, v, anchor, (b1, b2), group['lr'] * lr_scale / (1 - b1**t),
+                                    math.sqrt(1 - b2**t), group['eps'], legacy)
+                continue
             params.append(p)
             grads.append(p.grad)
             avgs.append(state['exp_avg'])
             sqs.append(state['exp_avg_sq'])
             steps.append(state['step'])
-        for lr_scale, (params, grads, avgs, sqs, steps) in buckets.items():
-            wd = 0.0 if lr_scale < 1.0 else group['weight_decay']
+        if params:
             _functional.adamw(params, grads, avgs, sqs, [], steps, foreach=True, fused=False, amsgrad=False,
-                              beta1=group['betas'][0], beta2=group['betas'][1], lr=group['lr'] * lr_scale,
-                              weight_decay=wd, eps=group['eps'], maximize=False)
-            if lr_scale < 1.0:
-                for p in params:
-                    st = self.state[p]
-                    if p.ndim >= 2 and 'dc_dir' in st and 'dc_coeff' in st and 'orth_gain' in st:
-                        u = st['dc_dir'].to(device=p.device, dtype=p.dtype)
-                        coeff_all = st['dc_coeff'].to(device=p.device, dtype=p.dtype)
-                        orth_all = st['orth_gain'].to(device=p.device, dtype=p.dtype)
-                        for idx, sl in enumerate(_mod_col_slices(p.shape[-1])):
-                            u_sl = u[:, sl]
-                            c_sl = coeff_all[:, idx:idx + 1]
-                            g_sl = orth_all[:, idx:idx + 1]
-                            w_sl = p[:, sl]
-                            orth = w_sl - (w_sl @ u_sl.T) @ u_sl
-                            w_sl.copy_(c_sl @ u_sl + orth * (g_sl / orth.norm(dim=-1, keepdim=True).clamp_min(1e-12)))
-                    elif p.ndim >= 2:
-                        gain = st['row_gain'].to(device=p.device, dtype=p.dtype)
-                        p.mul_(gain / p.norm(dim=-1, keepdim=True).clamp_min(1e-12))
-                    else:
-                        gain = st['row_gain'].to(device=p.device, dtype=p.dtype)
-                        p.copy_(gain)
+                              beta1=group['betas'][0], beta2=group['betas'][1], lr=group['lr'],
+                              weight_decay=group['weight_decay'], eps=group['eps'], maximize=False)
 
     def _cmuon(self, group: Group) -> None:
         mu, lr, wd = group['momentum'], group['lr'], group['weight_decay']
