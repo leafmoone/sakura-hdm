@@ -7,6 +7,7 @@ from typing import TypedDict, cast
 
 import torch
 from torch import nn
+from torch.nn import functional as F
 from torch.optim import Optimizer, _functional
 
 from .config import OptimConfig
@@ -60,6 +61,50 @@ def ns4(matrices: torch.Tensor) -> torch.Tensor:
     return torch.where(valid, x, 0.0)
 
 
+def _mod_col_slices(cols: int) -> tuple[slice, ...]:
+    if cols == 1280:
+        return (slice(0, 1024), slice(1024, 1280))
+    if cols == 5120:
+        return (slice(0, 4096), slice(4096, 5120))
+    return (slice(0, cols),)
+
+
+@torch.no_grad()
+def _shared_mod_dc_dirs(dit: nn.Module) -> dict[nn.Parameter, torch.Tensor]:
+    model = getattr(dit, 'model', dit)
+    time_emb = getattr(model, 'time_emb', None)
+    addon = getattr(model, 'addon_info_embs_proj', None)
+    if time_emb is None or addon is None:
+        return {}
+    ref = time_emb.proj[0].weight
+    t_grid = torch.linspace(0.01, 0.99, 64, device=ref.device, dtype=torch.float32)
+    aspect_grid = torch.ones(64, 1, device=ref.device, dtype=ref.dtype)
+    phase = (1000.0 * t_grid[:, None]) * time_emb.freqs.float()
+    in_t0 = torch.cat((phase.cos(), phase.sin()), dim=-1)
+    u_t0 = in_t0.mean(dim=0, keepdim=True).cpu()
+    in_a2 = F.mish(addon[0](aspect_grid)).float()
+    u_a2 = in_a2.mean(dim=0, keepdim=True).cpu()
+    te = time_emb(t_grid).to(ref.dtype) + addon(aspect_grid)
+    raw: dict[nn.Parameter, torch.Tensor] = {
+        time_emb.proj[0].weight: u_t0,
+        addon[2].weight: u_a2,
+    }
+    for aln in ('attn', 'xattn', 'ffw'):
+        mod = getattr(model, f'shared_adaln_{aln}', None)
+        if mod is not None:
+            h0 = mod[0](te)
+            h2 = mod[2](mod[1](h0))
+            raw[mod[1].weight] = h0.float().mean(dim=0, keepdim=True).cpu()
+            raw[mod[3].weight] = h2.float().mean(dim=0, keepdim=True).cpu()
+    dirs: dict[nn.Parameter, torch.Tensor] = {}
+    for p, vec in raw.items():
+        normed = torch.zeros_like(vec)
+        for sl in _mod_col_slices(vec.shape[-1]):
+            normed[:, sl] = F.normalize(vec[:, sl], dim=-1)
+        dirs[p] = normed
+    return dirs
+
+
 class HybridCMuon(Optimizer):
     def __init__(self, dit: nn.Module, connector: nn.Module, config: OptimConfig) -> None:
         groups: dict[str, Group] = {name: Group(name=name, params=[], chunks=[], lr_scales=[], lr=getattr(config.peak_lrs, name),
@@ -86,6 +131,7 @@ class HybridCMuon(Optimizer):
             rows, cols = p.shape[0] // count, p.shape[1]
             by_shape[rows, cols].extend(Chunk(p, j * rows, rows) for j in range(count))
         self.by_shape = dict(by_shape)
+        self._dc_dirs = _shared_mod_dc_dirs(dit)
 
     def _adamw(self, group: Group) -> None:
         buckets: defaultdict[float, tuple[list[torch.Tensor], list[torch.Tensor], list[torch.Tensor], list[torch.Tensor], list[torch.Tensor]]] = defaultdict(lambda: ([], [], [], [], []))
@@ -100,8 +146,19 @@ class HybridCMuon(Optimizer):
                 state['step'] = torch.zeros((), dtype=torch.float32, device='cpu')
                 state['exp_avg'] = torch.zeros_like(p)
                 state['exp_avg_sq'] = torch.zeros_like(p)
-            if lr_scale < 1.0 and 'row_gain' not in state:
-                state['row_gain'] = p.detach().float().norm(dim=-1, keepdim=True) if p.ndim >= 2 else p.detach().float().clone()
+            if lr_scale < 1.0:
+                if 'row_gain' not in state:
+                    state['row_gain'] = p.detach().float().norm(dim=-1, keepdim=True) if p.ndim >= 2 else p.detach().float().clone()
+                u_dc = self._dc_dirs.get(p)
+                if u_dc is not None and ('dc_dir' not in state or 'dc_coeff' not in state or 'orth_gain' not in state):
+                    w = p.detach().float()
+                    u = u_dc.to(device=w.device, dtype=torch.float32)
+                    slices = _mod_col_slices(w.shape[-1])
+                    coeffs = [w[:, sl] @ u[:, sl].T for sl in slices]
+                    orths = [(w[:, sl] - c @ u[:, sl]).norm(dim=-1, keepdim=True).clamp_min(1e-12) for sl, c in zip(slices, coeffs)]
+                    state['dc_dir'] = u_dc.clone()
+                    state['dc_coeff'] = torch.cat(coeffs, dim=-1).cpu()
+                    state['orth_gain'] = torch.cat(orths, dim=-1).cpu()
             params, grads, avgs, sqs, steps = buckets[float(lr_scale)]
             params.append(p)
             grads.append(p.grad)
@@ -115,10 +172,23 @@ class HybridCMuon(Optimizer):
                               weight_decay=wd, eps=group['eps'], maximize=False)
             if lr_scale < 1.0:
                 for p in params:
-                    gain = self.state[p]['row_gain'].to(device=p.device, dtype=p.dtype)
-                    if p.ndim >= 2:
+                    st = self.state[p]
+                    if p.ndim >= 2 and 'dc_dir' in st and 'dc_coeff' in st and 'orth_gain' in st:
+                        u = st['dc_dir'].to(device=p.device, dtype=p.dtype)
+                        coeff_all = st['dc_coeff'].to(device=p.device, dtype=p.dtype)
+                        orth_all = st['orth_gain'].to(device=p.device, dtype=p.dtype)
+                        for idx, sl in enumerate(_mod_col_slices(p.shape[-1])):
+                            u_sl = u[:, sl]
+                            c_sl = coeff_all[:, idx:idx + 1]
+                            g_sl = orth_all[:, idx:idx + 1]
+                            w_sl = p[:, sl]
+                            orth = w_sl - (w_sl @ u_sl.T) @ u_sl
+                            w_sl.copy_(c_sl @ u_sl + orth * (g_sl / orth.norm(dim=-1, keepdim=True).clamp_min(1e-12)))
+                    elif p.ndim >= 2:
+                        gain = st['row_gain'].to(device=p.device, dtype=p.dtype)
                         p.mul_(gain / p.norm(dim=-1, keepdim=True).clamp_min(1e-12))
                     else:
+                        gain = st['row_gain'].to(device=p.device, dtype=p.dtype)
                         p.copy_(gain)
 
     def _cmuon(self, group: Group) -> None:

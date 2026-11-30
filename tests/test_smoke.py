@@ -692,6 +692,9 @@ def test_train_step_isolation_and_checkpoint(tmp_path: Path) -> None:
     assert not torch.equal(before, model.dit.model.backbone.enc_blocks[0][0].attn.qkv.weight)
     assert not torch.equal(adaln_before, adaln_w)
     torch.testing.assert_close(adaln_w.norm(dim=-1), adaln_row_norms, rtol=1e-5, atol=1e-6)
+    adaln_st = optimizer.state[adaln_w]
+    assert 'dc_dir' in adaln_st and 'dc_coeff' in adaln_st and 'orth_gain' in adaln_st
+    torch.testing.assert_close(adaln_w @ adaln_st['dc_dir'].T, adaln_st['dc_coeff'], rtol=1e-5, atol=1e-6)
     assert len(optimizer.param_groups) == 4
     state = TrainerState(step=4, optimizer=optimizer.state_dict(), scaler={}, rng=[], reservoir=['test'],
                          reservoir_seen=1, reservoir_rng=random.Random(42).getstate())
