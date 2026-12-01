@@ -10,9 +10,12 @@ from torch import nn  # type: ignore[import-not-found]
 from torch.optim import Optimizer, _functional
 
 from .config import OptimConfig
-from .xut_flat import CrossAttention, SelfAttention
+from .xut_flat import CrossAttention, FlatXUDiT, SelfAttention
 
 _GROUPS = ('xut_cmuon', 'xut_adamw', 'latent_io_adamw', 'connector_adamw')
+_EXPANDED_GROUPS = ('inserted_cmuon', 'inserted_adamw', 'ctx_proj_adamw')
+_BASE_GROUPS = {'xut_cmuon', 'xut_adamw', 'latent_io_adamw'}
+_LR_FALLBACKS = dict(zip(_EXPANDED_GROUPS, ('xut_cmuon', 'xut_adamw', 'xut_adamw'), strict=True))
 _BLOCK = re.compile(r'model\.(?:backbone\.(?:enc|dec)_blocks\.\d+\.\d+|(?:prev|post)_tread_trns\.blocks\.\d+)\.(.+)\.weight')
 _COUNTS = {'attn.qkv': 3, 'attn.out': 1, 'xattn.q': 1, 'xattn.kv': 2, 'xattn.out': 1, 'mlp.w12': 2, 'mlp.w3': 1}
 _SHARED_MOD_PREFIXES = ('model.time_emb.', 'model.addon_info_embs_proj.', 'model.shared_adaln_')
@@ -83,6 +86,11 @@ def apply_qk_clip(dit: nn.Module, tau: float = _QK_CLIP_TAU) -> tuple[float, int
     clipped_heads = 0
     for mod, hmax in zip(recorded, stacked.unbind(0), strict=True):
         mod.max_logits.clear()
+        if isinstance(mod, SelfAttention):
+            if not mod.qkv.weight.requires_grad:
+                continue
+        elif not (mod.q.weight.requires_grad and mod.kv.weight.requires_grad):
+            continue
         over = hmax > tau
         if not over.any():
             continue
@@ -99,14 +107,28 @@ def apply_qk_clip(dit: nn.Module, tau: float = _QK_CLIP_TAU) -> tuple[float, int
     return worst, clipped_heads
 
 
+def peak_lr(config: OptimConfig, group: str) -> float:
+    value = getattr(config.peak_lrs, group)
+    return getattr(config.peak_lrs, _LR_FALLBACKS[group]) if value is None else value
+
+
 class HybridCMuon(Optimizer):
     def __init__(self, dit: nn.Module, connector: nn.Module, config: OptimConfig) -> None:
-        groups: dict[str, Group] = {name: Group(name=name, params=[], chunks=[], lr_scales=[], lr=getattr(config.peak_lrs, name),
+        inserted = dit.inserted_param_ids() if isinstance(dit, FlatXUDiT) else set()
+        # The schedule can change on resume; only topology determines group membership.
+        expanded = bool(inserted)
+        names = _GROUPS + (_EXPANDED_GROUPS if expanded else ())
+        groups: dict[str, Group] = {name: Group(name=name, params=[], chunks=[], lr_scales=[], lr=peak_lr(config, name),
                                                momentum=config.cmuon_momentum, weight_decay=config.weight_decay,
-                                               betas=config.betas, eps=config.eps) for name in _GROUPS}
+                                               betas=config.betas, eps=config.eps) for name in names}
         for name, p in dit.named_parameters():
             count = cmuon_chunks(name)
-            route = 'xut_cmuon' if count else 'latent_io_adamw' if name.startswith(('model.in_patch.', 'model.out_patch.')) else 'xut_adamw'
+            if id(p) in inserted:
+                route = 'inserted_cmuon' if count else 'inserted_adamw'
+            elif expanded and name.startswith('model.ctx_proj.'):
+                route = 'ctx_proj_adamw'
+            else:
+                route = 'xut_cmuon' if count else 'latent_io_adamw' if name.startswith(('model.in_patch.', 'model.out_patch.')) else 'xut_adamw'
             if count and (p.ndim != 2 or p.shape[0] % count):
                 raise ValueError(f'Invalid CMuon matrix/chunk shape: {name}')
             groups[route]['params'].append(p)
@@ -114,23 +136,30 @@ class HybridCMuon(Optimizer):
             groups[route]['lr_scales'].append(_SHARED_MOD_LR_SCALE if name.startswith(_SHARED_MOD_PREFIXES) else 1.0)
         groups['connector_adamw']['params'].extend(connector.parameters())
         groups['connector_adamw']['lr_scales'].extend(1.0 for _ in connector.parameters())
-        if any(not group['params'] for group in groups.values()):
+        if any(not groups[name]['params'] for name in _GROUPS):
             raise ValueError('Expected XUT CMuon, XUT AdamW, latent I/O AdamW and connector AdamW groups')
         if any(p.dtype != torch.float32 for group in groups.values() for p in group['params']):
             raise ValueError('HybridCMuon requires FP32 master parameters')
         super().__init__(cast(list[dict[str, object]], list(groups.values())), {})
-        by_shape: defaultdict[tuple[int, int], list[Chunk]] = defaultdict(list)
-        muon = groups['xut_cmuon']
-        for p, count in zip(muon['params'], muon['chunks'], strict=True):
-            rows, cols = p.shape[0] // count, p.shape[1]
-            by_shape[rows, cols].extend(Chunk(p, j * rows, rows) for j in range(count))
-        self.by_shape = dict(by_shape)
+        self.by_shape: dict[str, dict[tuple[int, int], list[Chunk]]] = {}
+        for name, group in groups.items():
+            if name.endswith('_cmuon'):
+                by_shape: defaultdict[tuple[int, int], list[Chunk]] = defaultdict(list)
+                for p, count in zip(group['params'], group['chunks'], strict=True):
+                    rows, cols = p.shape[0] // count, p.shape[1]
+                    by_shape[rows, cols].extend(Chunk(p, j * rows, rows) for j in range(count))
+                self.by_shape[name] = dict(by_shape)
         self._dit = dit
         self._shared = {p for n, p in dit.named_parameters() if n.startswith(_SHARED_MOD_PREFIXES)}
         self.last_max_logit = 0.0
         self.last_clipped_heads = 0
 
     def load_state_dict(self, state_dict: dict[str, object]) -> None:
+        saved = state_dict.get('param_groups')
+        if not isinstance(saved, list) or [(g.get('name'), len(g['params'])) for g in saved] != [
+            (g['name'], len(g['params'])) for g in self.param_groups
+        ]:
+            raise ValueError('Optimizer checkpoint parameter groups do not match this architecture')
         super().load_state_dict(state_dict)
         for group in self.param_groups:
             typed = cast(Group, group)
@@ -152,7 +181,7 @@ class HybridCMuon(Optimizer):
             group['lr_scales'] = lr_scales
         buckets: dict[float, tuple[list[torch.Tensor], list[torch.Tensor], list[torch.Tensor], list[torch.Tensor], list[torch.Tensor]]] = {}
         for p, lr_scale in zip(group['params'], lr_scales, strict=True):
-            if p.grad is None or lr_scale <= 0.0:
+            if not p.requires_grad or p.grad is None or lr_scale <= 0.0:
                 continue
             if p.grad.is_sparse:
                 raise ValueError('Hybrid AdamW requires dense gradients')
@@ -175,7 +204,7 @@ class HybridCMuon(Optimizer):
     def _cmuon(self, group: Group) -> None:
         mu, lr, wd = group['momentum'], group['lr'], group['weight_decay']
         for p in group['params']:
-            if p.grad is None:
+            if not p.requires_grad or p.grad is None:
                 continue
             if p.grad.is_sparse:
                 raise ValueError('CMuon requires dense gradients')
@@ -185,10 +214,10 @@ class HybridCMuon(Optimizer):
             buf = state['momentum_buffer'] = state['momentum_buffer'].float()
             buf.lerp_(p.grad.float(), 1 - mu)
             p.mul_(1 - lr * wd)
-        for (rows, cols), chunks in self.by_shape.items():
+        for (rows, cols), chunks in self.by_shape[group['name']].items():
             # Bound temporary FP32 workspaces independently of model depth.
             batch = max(1, min(16, 16_000_000 // (rows * cols)))
-            active = [chunk for chunk in chunks if chunk.param.grad is not None]
+            active = [chunk for chunk in chunks if chunk.param.requires_grad and chunk.param.grad is not None]
             for start in range(0, len(active), batch):
                 current = active[start:start + batch]
                 directions: list[torch.Tensor] = []
@@ -209,7 +238,9 @@ class HybridCMuon(Optimizer):
                 loss = closure()
         for group in self.param_groups:
             typed = cast(Group, group)
-            if typed['name'] == 'xut_cmuon':
+            if not typed['params'] or not typed['lr']:
+                continue
+            if typed['name'].endswith('_cmuon'):
                 with torch.autocast(typed['params'][0].device.type, enabled=False):
                     self._cmuon(typed)
             else:
@@ -225,4 +256,9 @@ def set_cosine_lr(optimizer: HybridCMuon, config: OptimConfig, step: int) -> Non
         progress = min(1.0, (step - config.warmup_steps) / max(1, config.max_steps - config.warmup_steps))
         ratio = config.min_lr_ratio + (1 - config.min_lr_ratio) * (1 + math.cos(math.pi * progress)) / 2
     for group in optimizer.param_groups:
-        group['lr'] = getattr(config.peak_lrs, group['name']) * ratio
+        name = group['name']
+        base_warmup = 1.0
+        if config.freeze_base_steps and name in _BASE_GROUPS:
+            age = step - config.freeze_base_steps
+            base_warmup = 0.0 if age <= 0 else min(1.0, age / max(1, config.warmup_steps))
+        group['lr'] = peak_lr(config, name) * ratio * base_warmup

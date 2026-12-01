@@ -5,6 +5,7 @@ from collections.abc import Iterable, Iterator
 from dataclasses import asdict, dataclass, replace
 import io
 import json
+import math
 from pathlib import Path
 import random
 import struct
@@ -122,6 +123,12 @@ def make_cropped_pos(top: int, left: int, full_height: int, full_width: int,
     y = ((torch.arange(top, top + out_height, dtype=torch.float32) + 0.5) * 2 - full_height) / scale
     x = ((torch.arange(left, left + out_width, dtype=torch.float32) + 0.5) * 2 - full_width) / scale
     return torch.stack(torch.meshgrid(y, x, indexing='ij'), dim=-1).reshape(-1, 2)
+
+
+def image_aspect(mode: str, target_h: int, target_w: int, legacy_ratio: float) -> float:
+    if mode == 'log_target':
+        return math.log(target_w / target_h)
+    return legacy_ratio
 
 
 def shifted_crop(image: Image.Image, source_size: tuple[int, int], target_size: tuple[int, int],
@@ -265,6 +272,8 @@ def read_rows(path: Path, shard_name: str, cycle: int, config: TrainConfig, toke
                 Image.DecompressionBombError, json.JSONDecodeError, struct.error, zlib.error):
             # A malformed member must not stop the worker or discard its valid siblings.
             continue
+        height, width = pixels.shape[-2:]
+        aspect = image_aspect(config.data.aspect_mode, height, width, aspect)
         yield PreparedRow(pixels, pos, aspect, prompt, ids)
 
 

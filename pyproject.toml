@@ -5,7 +5,7 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "sakura-hdm"
 version = "0.1.0"
-description = "Standalone PyTorch DDP training stack for 256px Mage-Flow-VAE + FlatXUDiT-1280 + Qwen3.5-2B"
+description = "Standalone PyTorch DDP training for FlatXUDiT and Qwen3.5 with Mage-Flow or EQ-SDXL VAE"
 readme = "README.md"
 requires-python = ">=3.11"
 dependencies = [
@@ -16,7 +16,7 @@ dependencies = [
   "safetensors>=0.4",
   "swanlab>=0.10.6",
   "torch>=2.5",
-  "transformers>=4.48",
+  "transformers>=5.23.0",
   "webdataset>=0.2",
 ]
 

@@ -15,18 +15,20 @@ import yaml
 
 from PIL import Image, PngImagePlugin
 import pytest
-from safetensors.torch import load_file
+from safetensors.torch import load_file, save_file
 import torch
 
 from sakura_hdm.config import TrainConfig, load_train_config
-from sakura_hdm.data import arb_buckets, make_cropped_pos, pack_sequences, pad_sequences, read_rows, render_prompt, shifted_crop
+from sakura_hdm.data import arb_buckets, image_aspect, make_cropped_pos, pack_sequences, pad_sequences, read_rows, render_prompt, shifted_crop
 from sakura_hdm.text_encoder import FrozenQwenTextEncoder
-from sakura_hdm.optim import HybridCMuon, apply_qk_clip, clear_qk_logits, cmuon_chunks, ns4
-from sakura_hdm.xut_flat import (FlatXUDiT, expand_modulations, gated_residual, powlu_mul,
+from sakura_hdm.optim import HybridCMuon, apply_qk_clip, clear_qk_logits, cmuon_chunks, ns4, set_cosine_lr
+from sakura_hdm.vae import EqSdxlVae
+from sakura_hdm.xut_flat import (FlatXUDiT, OutPatch, expand_modulations, gated_residual, load_depth_expanded_weights, pointwise, powlu_mul,
                                  transfer_tensor, transfer_widened_weights)
 from scripts import redeploy
 from scripts.ms_publish import Options, PrivateRepoRequired, PublishError, Publisher, ensure_repo, locked
-from scripts.train import TrainerState, Trainable, prune_checkpoints, read_trainer_state, write_checkpoint
+from scripts.train import (Run, TrainerState, Trainable, base_trainable, checkpoint_load, create_run, enter_update_stage,
+                           flow_inputs, prune_checkpoints, read_trainer_state, resume_contract, wrap_ddp, write_checkpoint)
 
 if TYPE_CHECKING:
     from sakuradatasetservice.manifest import DatasetManifest, ShardRecord
@@ -42,6 +44,247 @@ def _small_config(config: TrainConfig) -> TrainConfig:
         xut=replace(config.model.xut, input_dim=4, ctx_dim=8, dim=16, heads=2,
                     dim_head=8, mlp_dim=32, depth=2, dec_blocks=2,
                     post_tread_depth=1, compile=False)))
+
+
+def _small_eq_config() -> TrainConfig:
+    cfg = load_train_config(ROOT / 'configs' / 'train_512_eq_xut32.yaml')
+    return replace(cfg, model=replace(cfg.model,
+        connector=replace(cfg.model.connector, input_dim=8, output_dim=8),
+        xut=replace(cfg.model.xut, ctx_dim=8, dim=16, heads=2, dim_head=8, mlp_dim=32,
+                    compile=False, block_compile=False, tread_dropout=0.0)))
+
+
+def test_eq_geometry_and_vae(tmp_path: Path) -> None:
+    old = load_train_config(CONFIG)
+    assert old.model.vae.kind == 'mage_flow' and old.model.xut.powlu_checkpoint
+    assert old.data.aspect_mode == 'linear' and not old.optim.freeze_base_steps
+    assert old.model.vae.compile is False
+    assert old.model.xut.compile and not old.model.xut.block_compile
+    cfg = load_train_config(ROOT / 'configs' / 'train_512_eq_xut32.yaml')
+    starter = load_train_config(ROOT / 'configs' / 'train_256_eq_xut32.yaml')
+    assert cfg.model.vae.kind == 'eq_sdxl' and cfg.data.resolution == (512, 512)
+    assert starter.data.resolution == (256, 256) and resume_contract(starter) == resume_contract(cfg)
+    assert starter.model.vae.compile is True and cfg.model.vae.compile is True
+    assert all(c.model.xut.compile and c.model.xut.block_compile for c in (starter, cfg))
+    with patch('sakura_hdm.xut_flat.pointwise', wraps=pointwise) as inner:
+        dit = FlatXUDiT(replace(_small_eq_config().model.xut, compile=True, block_compile=True))
+    assert inner.call_args_list and all(not call.args[1] for call in inner.call_args_list)
+    keys = dit.state_dict().keys()
+    # Install lazy wrappers without executing a compiled graph on the test host.
+    with patch('torch.compile', wraps=torch.compile) as compile_fn:
+        dit.compile_blocks()
+        dit.compile_blocks()
+    assert compile_fn.call_count == 32
+    assert all(call.kwargs == {'mode': 'default', 'dynamic': True} for call in compile_fn.call_args_list)
+    assert dit.state_dict().keys() == keys
+    assert image_aspect('linear', 16, 32, 3.0) == 3.0
+    assert image_aspect('log_target', 16, 16, 3.0) == 0.0
+    assert image_aspect('log_target', 16, 32, 3.0) == pytest.approx(0.69314718056)
+    assert image_aspect('log_target', 32, 16, 3.0) == pytest.approx(-0.69314718056)
+    with torch.no_grad():
+        out_patch = OutPatch(cfg.model.xut)
+        out_patch.proj.weight.zero_()
+        out_patch.proj.bias.copy_(torch.arange(16))
+        y = out_patch(torch.zeros(1, 2, cfg.model.xut.dim), 1, 2)
+    torch.testing.assert_close(y[0, 2], torch.tensor([[2., 6., 2., 6.], [10., 14., 10., 14.]]))
+
+    vae_config = {'_class_name': 'AutoencoderKL', 'act_fn': 'silu', 'in_channels': 3, 'out_channels': 3,
+                  'latent_channels': 4, 'block_out_channels': [8, 16, 32, 32], 'norm_num_groups': 4,
+                  'layers_per_block': 2, 'down_block_types': ['DownEncoderBlock2D'] * 4,
+                  'up_block_types': ['UpDecoderBlock2D'] * 4, 'mid_block_add_attention': True,
+                  'latents_mean': [0.12345, -0.25, 0.5, 1.0], 'latents_std': [0.51, 1.0, 2.0, 4.0],
+                  'scaling_factor': 0.13025}
+    with pytest.raises(ValueError, match='positive stds'):
+        EqSdxlVae({**vae_config, 'latents_std': [1, 1, 0, 1]})
+    (tmp_path / 'config.json').write_text(json.dumps(vae_config), encoding='utf-8')
+    weights = tmp_path / 'diffusion_pytorch_model.safetensors'
+    torch.manual_seed(29)
+    state = EqSdxlVae(vae_config).state_dict()
+    assert state['encoder.down_blocks.0.downsamplers.0.conv.weight'].shape == (8, 8, 3, 3)
+    assert state['decoder.mid_block.attentions.0.to_out.0.weight'].shape == (32, 32)
+    assert state['decoder.up_blocks.2.resnets.2.conv2.weight'].shape == (16, 16, 3, 3)
+    save_file({k: v for k, v in state.items() if k != 'quant_conv.bias'}, weights)
+    with pytest.raises(RuntimeError, match='quant_conv.bias'):
+        EqSdxlVae.from_pretrained(tmp_path, torch.device('cpu'))
+    save_file(state, weights)
+    vae = EqSdxlVae.from_pretrained(tmp_path, torch.device('cpu')).train()
+    assert not vae.training and all(p.dtype == torch.bfloat16 and not p.requires_grad for p in vae.parameters())
+    torch.testing.assert_close(vae.latents_mean.flatten(), torch.tensor(vae_config['latents_mean']), rtol=0, atol=0)
+    torch.testing.assert_close(vae.latents_std.flatten(), torch.tensor(vae_config['latents_std']), rtol=0, atol=0)
+    torch.testing.assert_close(vae.decoder.conv_in.weight, state['decoder.conv_in.weight'].bfloat16())
+    pixels = torch.randint(0, 256, (1, 3, 16, 24), dtype=torch.uint8, generator=torch.Generator().manual_seed(29))
+    clean = vae.encode_uint8_to_fp32(pixels)
+    assert clean.shape == (1, 4, 2, 3) and clean.dtype == torch.float32
+    assert not clean.is_inference() and not clean.requires_grad and torch.isfinite(clean).all()
+    raw = vae.quant_conv(vae.encoder((pixels.float() / 127.5 - 1).bfloat16()))[:, :4]
+    torch.testing.assert_close(vae.denormalize(clean), raw.float(), rtol=0, atol=1e-6)
+    reconstructed = vae.decode_fp32_to_uint8(clean)
+    expected = vae.decoder(vae.post_quant_conv(raw)).float().clamp(-1, 1).add(1).mul(127.5).round().to(torch.uint8)
+    assert reconstructed.shape == (1, 16, 24, 3)
+    torch.testing.assert_close(reconstructed, expected.permute(0, 2, 3, 1), rtol=0, atol=0)
+    _, noisy, velocity = flow_inputs(clean, 0.0, 1.0)
+    layer = torch.nn.Conv2d(4, 4, 1)
+    ((layer(noisy) - velocity).square().mean() + layer(clean).square().mean()).backward()
+    assert layer.weight.grad is not None and torch.isfinite(layer.weight.grad).all()
+
+
+def test_eq_depth_expansion_identity_and_cold_start(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    torch.manual_seed(73)
+    cfg = _small_eq_config()
+    cfg = replace(cfg, optim=replace(cfg.optim, freeze_base_steps=2, warmup_steps=2))
+    x = cfg.model.xut
+    base = FlatXUDiT(replace(x, enc_blocks=1, dec_blocks=3)).eval()
+    # Exercise modulation besides its default all-zero initialization.
+    with torch.no_grad():
+        for head in (base.model.shared_adaln_attn, base.model.shared_adaln_xattn, base.model.shared_adaln_ffw):
+            head[-1].weight.normal_(std=0.02)
+    source = tmp_path / 'official.safetensors'
+    save_file(base.state_dict(), source)
+    model = Trainable(cfg)
+    bad = tmp_path / 'missing.safetensors'
+    save_file({k: v for k, v in base.state_dict().items() if k != 'model.addon_info_embs_proj.0.weight'}, bad)
+    with pytest.raises(ValueError, match='addon_info_embs_proj'):
+        load_depth_expanded_weights(bad, model.dit)
+    load_depth_expanded_weights(source, model.dit)
+    for name, w in base.state_dict().items():
+        assert torch.equal(model.dit.state_dict()[name], w), name
+    inserted = [m for m in model.dit.modules() if getattr(m, 'inserted', False)]
+    assert len(inserted) == 12 and all(m.xattn is None and not m.use_official_residual for m in inserted)
+    assert all(not m.mlp.recompute for m in inserted)
+    for stack, count in ((model.dit.model.backbone.enc_blocks, 1), (model.dit.model.backbone.dec_blocks, 3)):
+        for group in stack:
+            donor = group[count-1]
+            for block in group[count:]:
+                assert torch.equal(block.attn.qkv.weight, donor.attn.qkv.weight)
+                assert block.attn.qkv.weight.data_ptr() != donor.attn.qkv.weight.data_ptr()
+                assert not block.attn.out.weight.any() and not block.attn.out.bias.any()
+                assert not block.mlp.w3.weight.any() and not block.mlp.w3.bias.any()
+    lengths = (2, 1)
+    hidden = tuple(torch.randn(3, 8) for _ in range(4))
+    latent, t, aspect = torch.randn(2, 4, 4, 6), torch.tensor([0.37, 0.83]), torch.full((2,), 0.4055)
+    pos = make_cropped_pos(0, 0, 2, 3, 2, 3)[None].repeat(2, 1, 1)
+    with torch.no_grad():
+        expanded = model.eval()(hidden, latent, t, lengths, pos, aspect, None)
+        expected = base(latent, t, model.connector(hidden), lengths, pos, aspect)
+        torch.testing.assert_close(expanded, expected, atol=9e-5, rtol=0.0)
+    frozen = model.dit.model.backbone.enc_blocks[0][0].attn
+    frozen_w = frozen.qkv.weight.detach().clone()
+    model.dit.set_base_trainable(False)
+    opt = HybridCMuon(model.dit, model.connector, cfg.optim)
+    model.train()
+    set_cosine_lr(opt, cfg.optim, 1)
+    assert next(g['lr'] for g in opt.param_groups if g['name'] == 'xut_cmuon') == 0.0
+    model(hidden, latent, t, lengths, pos, aspect, None).square().mean().backward()
+    for block in inserted:
+        for p in (block.attn.out.weight, block.mlp.w3.weight):
+            assert p.grad is not None and p.grad.isfinite().all() and p.grad.abs().max() > 0
+    p = model.connector.proj.weight
+    assert p.grad is not None and p.grad.abs().max() > 0
+    frozen.max_logits[:] = [torch.full(frozen.head_shape[:1], 800.0)]
+    opt.step()
+    assert not frozen.max_logits and frozen.qkv.weight not in opt.state
+    assert torch.equal(frozen.qkv.weight, frozen_w) and opt.last_clipped_heads == 0
+    assert opt.state[p]['step'].item() == 1
+    if not torch.distributed.is_gloo_available():
+        pytest.skip('Gloo unavailable for stage transition/resume')
+    # One local CPU rank exercises actual reducer replacement, no DCU/environment needed.
+    torch.distributed.init_process_group('gloo', init_method=(tmp_path / 'gloo').as_uri(), rank=0, world_size=1)
+    try:
+        scaler = torch.amp.GradScaler('cuda', enabled=False)
+        run = Run(torch.device('cpu'), model, wrap_ddp(model, cfg, torch.device('cpu')),
+                  None, None, opt, scaler, False, resume_contract(cfg))
+        monkeypatch.setattr('scripts.train.FrozenQwenTextEncoder', lambda *args: None)
+        monkeypatch.setattr('scripts.train.load_vae', lambda *args: None)
+        def reload(step: int, new_freeze: int | None = None) -> Run:
+            contract = resume_contract(cfg)
+            assert 'freeze_base_steps' not in contract
+            # Verify both new and previous draft metadata can be resumed after a schedule edit.
+            if new_freeze is not None:
+                contract['freeze_base_steps'] = cfg.optim.freeze_base_steps
+            new_cfg = cfg if new_freeze is None else replace(cfg, optim=replace(cfg.optim, freeze_base_steps=new_freeze))
+            snapshot = TrainerState(step=step, optimizer=opt.state_dict(), scaler={}, rng=[], reservoir=[],
+                                    reservoir_seen=0, reservoir_rng=random.Random(0).getstate(), resume_contract=contract)
+            dest = tmp_path / f'checkpoint-{step}-{new_freeze}'
+            write_checkpoint(model, snapshot, dest)
+            loaded = read_trainer_state(dest)
+            resumed = create_run(new_cfg, tmp_path, dest, torch.device('cpu'), 0, loaded)
+            checkpoint_load(resumed, dest, 0, loaded)
+            return resumed
+
+        a = reload(1)
+        for freeze_until in (0, 1):
+            shortened = reload(1, new_freeze=freeze_until)
+            assert shortened.base_trainable
+            assert shortened.model.dit.model.backbone.enc_blocks[0][0].attn.qkv.weight.requires_grad
+            assert shortened.optimizer.state[shortened.model.connector.proj.weight]['step'].item() == 1
+        opt.zero_grad(set_to_none=True)
+        set_cosine_lr(opt, cfg.optim, 2)
+        run.ddp(hidden, latent, t, lengths, pos, aspect, None).square().mean().backward()
+        opt.step()
+        boundary = reload(2)
+        assert not a.base_trainable and boundary.base_trainable
+        assert not base_trainable(cfg, 1) and base_trainable(cfg, 2)
+        old_ddp = run.ddp
+        enter_update_stage(run, cfg, 2)
+        assert run.base_trainable and run.ddp is not old_ddp and run.optimizer is opt
+        assert opt.state[p]['step'].item() == 2
+        for variant in (run, boundary):
+            variant.optimizer.zero_grad(set_to_none=True)
+            set_cosine_lr(variant.optimizer, cfg.optim, 3)
+            variant.ddp(hidden, latent, t, lengths, pos, aspect, None).square().mean().backward()
+            variant.optimizer.step()
+        assert frozen.qkv.weight in opt.state and not torch.equal(frozen.qkv.weight, frozen_w)
+        assert opt.state[p]['step'].item() == 3
+        for a_w, b_w in zip(run.model.parameters(), boundary.model.parameters(), strict=True):
+            torch.testing.assert_close(a_w, b_w, rtol=0, atol=0)
+        b = reload(3)
+        assert b.base_trainable and b.optimizer.state[b.model.connector.proj.weight]['step'].item() == 3
+        extended = reload(3, new_freeze=4)
+        inherited = extended.model.dit.model.backbone.enc_blocks[0][0].attn.qkv.weight
+        assert not extended.base_trainable and not inherited.requires_grad
+        momentum = extended.optimizer.state[inherited]['momentum_buffer']
+        torch.testing.assert_close(momentum, opt.state[frozen.qkv.weight]['momentum_buffer'], rtol=0, atol=0)
+        longer = replace(cfg, optim=replace(cfg.optim, freeze_base_steps=4))
+        with pytest.raises(ValueError, match='cannot be negative'):
+            enter_update_stage(extended, longer, -1)
+        before = extended.ddp
+        enter_update_stage(extended, longer, 3)
+        assert extended.ddp is before and not extended.base_trainable
+        enter_update_stage(extended, longer, 4)
+        assert extended.ddp is not before and extended.base_trainable and inherited.requires_grad
+        assert extended.optimizer.state[inherited]['momentum_buffer'] is momentum
+    finally:
+        torch.distributed.destroy_process_group()
+
+
+def test_qwen_single_sequence_uses_dense_without_varlen_kwargs() -> None:
+    class Spy(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.layers = torch.nn.ModuleList([torch.nn.Identity()])
+            self.calls = []
+
+        def forward(self, input_ids, **kwargs):
+            self.calls.append((input_ids.shape, kwargs))
+            return self.layers[0](input_ids[..., None].float())
+
+    encoder = FrozenQwenTextEncoder.__new__(FrozenQwenTextEncoder)
+    torch.nn.Module.__init__(encoder)
+    spy = Spy()
+    encoder.model = spy
+    encoder.indices = (-1,)
+    encoder.use_varlen = True
+    for lengths in ((1,), (3,), (1, 2)):
+        ids = torch.arange(sum(lengths))
+        actual, = encoder(ids, None, lengths)
+        torch.testing.assert_close(actual, ids[:, None].float())
+        shape, kwargs = spy.calls[-1]
+        assert shape == (1, ids.numel())
+        if len(lengths) == 1:
+            assert kwargs['attention_mask'] is None and kwargs['position_ids'] is None
+            assert not any('seq_len' in key or 'max_length' in key for key in kwargs)
+        else:
+            assert kwargs['cu_seq_lens_q'].tolist() == [0, 1, 3] and kwargs['max_length_q'] == 2
 
 
 def test_config_and_segmented_widen() -> None:

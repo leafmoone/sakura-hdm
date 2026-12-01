@@ -1,0 +1,112 @@
+paths:
+  qwen_dir: models/Qwen3.5-2B
+  xut_init_dir: models/HDM-xut-340M-anime/transformer
+  eq_sdxl_vae_dir: models/HDM-xut-340M-anime/vae
+  sds_socket: tmp/data-mix/state-24-workers/data.sock
+  output_dir: runs/eq-xut32-512
+model:
+  qwen: {dtype: bfloat16, max_tokens: 512, use_fla: true, attn_implementation: flash_attention_2}
+  connector:
+    num_layers: 4
+    layer_indices: [-4, -3, -2, -1]
+    learnable_layer_weights: true
+    input_dim: 2048
+    output_dim: 1024
+    norm_eps: 1.0e-6
+    bias: true
+    init_std: 1.0e-3
+  # Set compile: false when enabling data.arb to avoid recompiling the encoder for each bucket shape.
+  vae: {kind: eq_sdxl, dtype: bfloat16, latent_channels: 4, downsample_factor: 8, compile: true}
+  xut:
+    input_dim: 4
+    patch_size: 2
+    dim: 1024
+    ctx_dim: 1024
+    heads: 16
+    dim_head: 64
+    mlp_dim: 3072
+    depth: 4
+    enc_blocks: 2
+    dec_blocks: 5
+    base_enc_blocks: 1
+    base_dec_blocks: 3
+    powlu_m: 3.0
+    tread_dropout: 0.5
+    prev_tread_depth: 1
+    post_tread_depth: 3
+    compile: true
+    block_compile: true
+    gradient_checkpointing: false
+    powlu_checkpoint: false
+    official_residual: true
+    official_skip: true
+    official_unpatch: true
+    clamp_adaln_gate: false
+    init_mode: depth_expand
+caption:
+  dropout:
+    all_condition: 0.10
+    tag: 0.1
+    candidate_source: 0.3
+    nl_all: 0.0
+    nl: {long_names: 0.3, long_no_names: 0.3, short_vibes: 0.3, nl2: 0.3, nl3: 0.3}
+data:
+  resolution: [512, 512]
+  crop_alignment: 16
+  aspect_mode: log_target
+  num_workers: 12
+  prefetch_factor: 3
+  pin_memory: true
+  length_sort_window_batches: 1
+  shuffle_buffer: 64
+  request_timeout_seconds: 300.0
+  no_upscale: true
+  arb:
+    enabled: false
+    base_area: 262144
+    quantum: 32
+    min_short_edge: 256
+    max_aspect_ratio: 4.0
+    min_crop_retention: 0.8
+  transparent_background:
+    enabled: false
+    trigger_tag: transparent_background
+    replacement_tag: white_background
+    composite_color: white
+    conflict_background_tags: []
+    special_alpha_tags: []
+flow: {logit_mean: 0.0, logit_std: 1.0}
+optim:
+  global_batch_size: 528
+  micro_batch_size: 24
+  grad_accum_steps: 11
+  max_steps: 60000
+  freeze_base_steps: 500
+  warmup_steps: 500
+  min_lr_ratio: 0.01
+  grad_clip: 1.0
+  weight_decay: 0.01
+  betas: [0.9, 0.999]
+  eps: 1.0e-8
+  cmuon_momentum: 0.95
+  peak_lrs:
+    xut_cmuon: 5.0e-5
+    xut_adamw: 3.0e-5
+    inserted_cmuon: 2.0e-4
+    inserted_adamw: 1.0e-4
+    latent_io_adamw: 5.0e-5
+    ctx_proj_adamw: 3.0e-4
+    connector_adamw: 1.0e-3
+runtime:
+  seed: 42
+  precision: bf16
+  ddp_bucket_view: true
+  log_every_steps: 10
+  save_every_steps: 100
+  keep_last_checkpoints: 5
+  sample_every_steps: 500
+  sample_count: 6
+  sample_steps: 24
+  sample_cfg: 3.0
+  swanlab_mode: online
+  swanlab_project: mobile-sakurahdm

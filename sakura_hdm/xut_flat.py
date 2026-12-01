@@ -126,7 +126,7 @@ class AxialRoPE(nn.Module):
         super().__init__()
         log_freqs = torch.linspace(math.log(math.pi), math.log(5 * math.pi), config.dim_head // 4)
         self.freqs = nn.Parameter(log_freqs[None, :, None].expand(config.heads, -1, 2).clone())
-        self.rotate = pointwise(axial_rope, config.compile)
+        self.rotate = pointwise(axial_rope, config.compile and not config.block_compile)
 
     def forward(self, x: torch.Tensor, pos: torch.Tensor) -> torch.Tensor:
         return self.rotate(x, pos, self.freqs)
@@ -169,11 +169,12 @@ class FeedForward(nn.Module):
         super().__init__()
         self.w12 = nn.Linear(config.dim, 2 * config.mlp_dim)
         self.w3 = nn.Linear(config.mlp_dim, config.dim)
-        self.activation = partial(pointwise(powlu_mul, config.compile), m=config.powlu_m)
+        self.activation = partial(pointwise(powlu_mul, config.compile and not config.block_compile), m=config.powlu_m)
+        self.recompute = config.powlu_checkpoint
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         w12 = self.w12(x)
-        if self.training and torch.is_grad_enabled():
+        if self.recompute and self.training and torch.is_grad_enabled():
             act = checkpoint(self.activation, w12, use_reentrant=False, preserve_rng_state=False)
         else:
             act = self.activation(w12)
@@ -184,7 +185,7 @@ class IndexedAdaLN(nn.Module):
     def __init__(self, config: XutConfig) -> None:
         super().__init__()
         self.norm = nn.RMSNorm(config.dim, eps=1e-6)
-        self.modulate = pointwise(apply_adaln, config.compile)
+        self.modulate = pointwise(apply_adaln, config.compile and not config.block_compile)
 
     def forward(self, x: torch.Tensor, modulation: Modulation) -> torch.Tensor:
         normed = F.rms_norm(x.float(), self.norm.normalized_shape, self.norm.weight.float(), 1e-6).to(modulation[0].dtype)
@@ -192,8 +193,10 @@ class IndexedAdaLN(nn.Module):
 
 
 class FlatBlock(nn.Module):
-    def __init__(self, config: XutConfig, cross: bool) -> None:
+    def __init__(self, config: XutConfig, cross: bool, inserted: bool = False) -> None:
         super().__init__()
+        self.inserted = inserted
+        self.use_official_residual = config.official_residual and not inserted
         self.ctx_from_self = cross
         self.attn = SelfAttention(config)
         self.attn_pre_norm = IndexedAdaLN(config)
@@ -201,18 +204,19 @@ class FlatBlock(nn.Module):
         self.xattn_pre_norm = IndexedAdaLN(config) if cross else None
         self.mlp = FeedForward(config)
         self.mlp_pre_norm = IndexedAdaLN(config)
-        self.residual = pointwise(gated_residual, config.compile)
+        self.residual = pointwise(gated_residual, config.compile and not config.block_compile)
 
     def forward(self, x: torch.Tensor, context: torch.Tensor | None, pos: torch.Tensor, layout: FlatLayout,
                 mods: Modulations) -> torch.Tensor:
         normed = self.attn_pre_norm(x, mods[0])
-        x = self.residual(x, self.attn(normed, pos, layout), mods[0][2])
+        x = self.residual(normed if self.use_official_residual else x, self.attn(normed, pos, layout), mods[0][2])
         if self.xattn is not None and self.xattn_pre_norm is not None:
             if context is None:
                 raise ValueError('Decoder cross-attention requires its paired encoder output')
             normed = self.xattn_pre_norm(x, mods[1])
-            x = self.residual(x, self.xattn(normed, context, pos, layout), mods[1][2])
-        return self.residual(x, self.mlp(self.mlp_pre_norm(x, mods[2])), mods[2][2])
+            x = self.residual(normed if self.use_official_residual else x, self.xattn(normed, context, pos, layout), mods[1][2])
+        normed = self.mlp_pre_norm(x, mods[2])
+        return self.residual(normed if self.use_official_residual else x, self.mlp(normed), mods[2][2])
 
 
 def run_block(block: FlatBlock, x: torch.Tensor, context: torch.Tensor | None, pos: torch.Tensor,
@@ -237,8 +241,13 @@ class FlatStack(nn.Module):
 class FlatBackbone(nn.Module):
     def __init__(self, config: XutConfig) -> None:
         super().__init__()
-        self.enc_blocks = nn.ModuleList(nn.ModuleList(FlatBlock(config, False) for _ in range(config.enc_blocks)) for _ in range(config.depth))
-        self.dec_blocks = nn.ModuleList(nn.ModuleList(FlatBlock(config, i == 0) for i in range(config.dec_blocks)) for _ in range(config.depth))
+        base_enc = config.enc_blocks if config.base_enc_blocks is None else config.base_enc_blocks
+        base_dec = config.dec_blocks if config.base_dec_blocks is None else config.base_dec_blocks
+        if not 1 <= base_enc <= config.enc_blocks or not 1 <= base_dec <= config.dec_blocks:
+            raise ValueError('XUT base block counts must be positive and not exceed total block counts')
+        self.enc_blocks = nn.ModuleList(nn.ModuleList(FlatBlock(config, False, i >= base_enc) for i in range(config.enc_blocks)) for _ in range(config.depth))
+        self.dec_blocks = nn.ModuleList(nn.ModuleList(FlatBlock(config, i == 0, i >= base_dec) for i in range(config.dec_blocks)) for _ in range(config.depth))
+        self.official_skip = config.official_skip
         self.recompute = config.gradient_checkpointing
 
     def forward(self, x: torch.Tensor, pos: torch.Tensor, layout: FlatLayout, mods: Modulations) -> torch.Tensor:
@@ -247,7 +256,8 @@ class FlatBackbone(nn.Module):
             for block in group:
                 x = run_block(block, x, None, pos, layout, mods, self.recompute)
             skips.append(x)
-        for group, skip in zip(self.dec_blocks, reversed(skips), strict=True):
+        contexts = [skips[-1]] * len(self.dec_blocks) if self.official_skip else reversed(skips)
+        for group, skip in zip(self.dec_blocks, contexts, strict=True):
             for block in group:
                 x = run_block(block, x, skip if block.ctx_from_self else None, pos, layout, mods, self.recompute)
         return x
@@ -267,11 +277,17 @@ class OutPatch(nn.Module):
         super().__init__()
         self.proj = nn.Linear(config.dim, config.input_dim * config.patch_size**2)
         self.patch_size = config.patch_size
+        self.channels = config.input_dim
+        self.official_unpatch = config.official_unpatch
         nn.init.normal_(self.proj.weight, std=0.02 / math.sqrt(config.dim))
         nn.init.zeros_(self.proj.bias)
 
     def forward(self, x: torch.Tensor, height: int, width: int) -> torch.Tensor:
-        return F.pixel_shuffle(self.proj(x).transpose(1, 2).reshape(x.shape[0], -1, height, width), self.patch_size)
+        projected = self.proj(x)
+        b, p, c = x.shape[0], self.patch_size, self.channels
+        if self.official_unpatch:
+            return projected.reshape(b, height, width, p, p, c).permute(0, 5, 1, 3, 2, 4).reshape(b, c, height * p, width * p)
+        return F.pixel_shuffle(projected.transpose(1, 2).reshape(b, -1, height, width), p)
 
 
 class TimeEmbedding(nn.Module):
@@ -310,6 +326,11 @@ class FlatCore(nn.Module):
         self.post_tread_trns = FlatStack(config, config.post_tread_depth)
         self.tread_dropout = config.tread_dropout
         self.patch_size = config.patch_size
+        self.clamp_adaln_gate = config.clamp_adaln_gate
+        # Keep the shared-head gradient scale tied to the inherited backbone depth.
+        base_enc = config.enc_blocks if config.base_enc_blocks is None else config.base_enc_blocks
+        base_dec = config.dec_blocks if config.base_dec_blocks is None else config.base_dec_blocks
+        self.inv_base_depth = 1.0 / max(config.prev_tread_depth + config.post_tread_depth + config.depth * (base_enc + base_dec), 1)
 
     def forward(self, latent: torch.Tensor, t: torch.Tensor, text: torch.Tensor, lengths: tuple[int, ...],
                 pos_map: torch.Tensor, aspect: torch.Tensor) -> torch.Tensor:
@@ -325,8 +346,7 @@ class FlatCore(nn.Module):
         x = img.new_empty((b * n_img + txt.shape[0], dim), dtype=torch.float32).index_copy_(0, img_idx, img.flatten(0, 1).float())
         x.index_copy_(0, layout.text_indices, txt.float())
         pos = pos_map.new_zeros((x.shape[0], 2), dtype=torch.float32).index_copy_(0, img_idx, pos_map.float().flatten(0, 1))
-        total_blocks = len(self.prev_tread_trns.blocks) + sum(len(g) for g in self.backbone.enc_blocks) + sum(len(g) for g in self.backbone.dec_blocks) + len(self.post_tread_trns.blocks)
-        inv_depth = 1.0 / max(total_blocks, 1)
+        inv_depth = self.inv_base_depth
         with torch.autocast(device_type, enabled=False):
             time = self.time_emb(t.float()) + self.addon_info_embs_proj(aspect[:, None].float())
             packed_parts: list[torch.Tensor] = []
@@ -334,7 +354,10 @@ class FlatCore(nn.Module):
                 raw = module(time)
                 raw = raw * inv_depth + raw.detach() * (1.0 - inv_depth)
                 scale, shift, gate = raw.chunk(3, dim=-1)
-                packed_parts.extend((scale.clamp(-12.0, 12.0) + 1.0, shift.clamp(-12.5, 12.5), gate.clamp(-2.0, 2.55) + 1.0))
+                if self.clamp_adaln_gate:
+                    # Preserve the full legacy clamp policy; official modulation has no clamps.
+                    scale, shift, gate = scale.clamp(-12.0, 12.0), shift.clamp(-12.5, 12.5), gate.clamp(-2.0, 2.55)
+                packed_parts.extend((scale + 1.0, shift, gate + 1.0))
             packed = torch.cat(packed_parts, dim=-1)
             mods = expand_modulations(packed, layout.sample_ids, compute_dtype)
         x = self.prev_tread_trns(x, pos, layout, mods)
@@ -359,10 +382,74 @@ class FlatXUDiT(nn.Module):
     def __init__(self, config: XutConfig) -> None:
         super().__init__()
         self.model = FlatCore(config)
+        self._blocks_compiled = False
+
+    def compile_blocks(self) -> None:
+        if self._blocks_compiled:
+            return
+        from torch._dynamo import config as dynamo_config
+
+        # Three block variants across Stage A, Stage B and eval can yield nine frames (default limit: eight).
+        dynamo_config.recompile_limit = max(dynamo_config.recompile_limit, 32)
+        # Keep parameter names and allow the eager varlen attention boundary.
+        for block in self.modules():
+            if isinstance(block, FlatBlock):
+                block.compile(mode='default', dynamic=True)
+        self._blocks_compiled = True
+
+    def inserted_param_ids(self) -> set[int]:
+        return {id(p) for block in self.modules() if isinstance(block, FlatBlock) and block.inserted
+                for p in block.parameters()}
+
+    def set_base_trainable(self, enabled: bool) -> None:
+        inserted = self.inserted_param_ids()
+        for name, param in self.named_parameters():
+            param.requires_grad_(enabled or id(param) in inserted or (bool(inserted) and name.startswith('model.ctx_proj.')))
 
     def forward(self, latent: torch.Tensor, t: torch.Tensor, text: torch.Tensor, lengths: tuple[int, ...],
                 pos_map: torch.Tensor, aspect: torch.Tensor) -> torch.Tensor:
         return self.model(latent, t, text, lengths, pos_map, aspect)
+
+
+@torch.no_grad()
+def load_depth_expanded_weights(checkpoint_path: Path, dit: FlatXUDiT) -> None:
+    from safetensors import safe_open
+
+    clones: dict[str, str] = {}
+    zero: set[str] = set()
+    for name, stack in (('enc_blocks', dit.model.backbone.enc_blocks), ('dec_blocks', dit.model.backbone.dec_blocks)):
+        for g, group in enumerate(stack):
+            base_idx = -1
+            for i, block in enumerate(group):
+                if not block.inserted:
+                    base_idx = i
+                    continue
+                if base_idx < 0:
+                    raise ValueError('Inserted XUT block has no preceding base block')
+                prefix = f'model.backbone.{name}.{g}.'
+                for suffix in block.state_dict():
+                    key = f'{prefix}{i}.{suffix}'
+                    clones[key] = f'{prefix}{base_idx}.{suffix}'
+                    if suffix.startswith(('attn.out.', 'mlp.w3.')):
+                        zero.add(key)
+
+    target = dit.state_dict()
+    expected = target.keys() - clones.keys()
+    with safe_open(checkpoint_path, framework='pt', device='cpu') as source:
+        keys = set(source.keys())
+        if keys != expected:
+            raise ValueError(f'Official XUT keys differ: missing={sorted(expected - keys)[:12]}, unexpected={sorted(keys - expected)[:12]}')
+        for key in target:
+            src = source.get_slice(clones.get(key, key))
+            if tuple(src.get_shape()) != target[key].shape:
+                raise ValueError(f'Official XUT shape mismatch for {key}: {src.get_shape()} vs {list(target[key].shape)}')
+        for key in expected:
+            target[key].copy_(source.get_tensor(key))
+    for key, donor in clones.items():
+        if key in zero:
+            target[key].zero_()
+        else:
+            target[key].copy_(target[donor])
 
 
 _PROJECTIONS = {'attn.qkv': (3, False), 'attn.out': (1, False), 'xattn.q': (1, False),

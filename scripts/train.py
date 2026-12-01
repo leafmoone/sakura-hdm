@@ -13,7 +13,7 @@ import re
 import shutil
 import tempfile
 from time import perf_counter
-from typing import TypedDict
+from typing import NotRequired, TypedDict
 
 os.environ.setdefault('PYTORCH_ALLOC_CONF', 'garbage_collection_threshold:0.8,max_split_size_mb:256')
 
@@ -30,8 +30,8 @@ from sakura_hdm.data import CudaPrefetcher, PreparedMicroBatch, make_loader
 from sakura_hdm.optim import HybridCMuon, clear_qk_logits, set_cosine_lr
 from sakura_hdm.sample import reservoir_add, save_preview
 from sakura_hdm.text_encoder import FrozenQwenTextEncoder
-from sakura_hdm.vae import FrozenMageVAE
-from sakura_hdm.xut_flat import FlatXUDiT, transfer_widened_weights
+from sakura_hdm.vae import FrozenVae, load_vae
+from sakura_hdm.xut_flat import FlatXUDiT, load_depth_expanded_weights, transfer_widened_weights
 
 
 class Trainable(nn.Module):
@@ -49,15 +49,17 @@ class Trainable(nn.Module):
         return self.dit(noisy, t, text, lengths, pos, aspect)
 
 
-@dataclass(frozen=True)
+@dataclass
 class Run:
     device: torch.device
     model: Trainable
     ddp: DistributedDataParallel
     qwen: FrozenQwenTextEncoder
-    vae: FrozenMageVAE
+    vae: FrozenVae
     optimizer: HybridCMuon
     scaler: torch.amp.GradScaler
+    base_trainable: bool
+    resume_contract: dict[str, object]
 
 
 @dataclass(frozen=True)
@@ -79,6 +81,7 @@ class TrainerState(TypedDict):
     reservoir: list[str]
     reservoir_seen: int
     reservoir_rng: object
+    resume_contract: NotRequired[dict[str, object]]
 
 
 def setup() -> tuple[torch.device, int, int]:
@@ -90,22 +93,75 @@ def setup() -> tuple[torch.device, int, int]:
     return device, dist.get_rank(), dist.get_world_size()
 
 
-def create_run(config: TrainConfig, root: Path, resume: Path | None, device: torch.device, rank: int) -> Run:
+def base_trainable(config: TrainConfig, completed_step: int) -> bool:
+    if completed_step < 0:
+        raise ValueError('Completed update count cannot be negative')
+    return completed_step >= config.optim.freeze_base_steps
+
+
+def wrap_ddp(model: Trainable, config: TrainConfig, device: torch.device) -> DistributedDataParallel:
+    return DistributedDataParallel(model, device_ids=[device.index] if device.type == 'cuda' else None,
+                                   gradient_as_bucket_view=config.runtime.ddp_bucket_view)
+
+
+def enter_update_stage(run: Run, config: TrainConfig, completed_step: int) -> None:
+    enabled = base_trainable(config, completed_step)
+    if enabled == run.base_trainable:
+        return
+    run.optimizer.zero_grad(set_to_none=True)
+    # DDP captures the trainable parameter set at construction. Retire its old reducer hooks first.
+    run.ddp.reducer._remove_autograd_hooks()
+    del run.ddp
+    run.model.dit.set_base_trainable(enabled)
+    run.ddp = wrap_ddp(run.model, config, run.device)
+    run.base_trainable = enabled
+
+
+def resume_contract(config: TrainConfig) -> dict[str, object]:
+    x = config.model.xut
+    return {'init_mode': x.init_mode, 'vae': config.model.vae.kind, 'patch_size': x.patch_size,
+            'official_residual': x.official_residual, 'official_skip': x.official_skip,
+            'official_unpatch': x.official_unpatch, 'clamp_adaln_gate': x.clamp_adaln_gate,
+            'base_enc_blocks': x.base_enc_blocks, 'base_dec_blocks': x.base_dec_blocks}
+
+
+def create_run(config: TrainConfig, root: Path, resume: Path | None, device: torch.device, rank: int,
+               state: TrainerState | None = None, *, completed_step: int = 0) -> Run:
+    contract = resume_contract(config)
+    step = completed_step
+    if resume is not None:
+        state = read_trainer_state(resume) if state is None else state
+        saved = state.get('resume_contract')
+        # Older draft checkpoints stored the freeze schedule alongside structural fields.
+        if saved is not None:
+            saved = {key: value for key, value in saved.items() if key != 'freeze_base_steps'}
+        legacy = config.model.xut.init_mode == 'widen'
+        if saved != contract and not (saved is None and legacy):
+            raise ValueError('Checkpoint architecture does not match the run configuration')
+        step = state['step']
+    enabled = base_trainable(config, step)
     torch.manual_seed(config.runtime.seed)
     model = Trainable(config)
     if resume is None:
-        transfer_widened_weights(root / config.paths.xut_init_dir / 'diffusion_pytorch_model.safetensors', model.dit)
+        weights = root / config.paths.xut_init_dir / 'diffusion_pytorch_model.safetensors'
+        if config.model.xut.init_mode == 'depth_expand':
+            load_depth_expanded_weights(weights, model.dit)
+        else:
+            transfer_widened_weights(weights, model.dit)
     else:
         model.load_state_dict(load_file(resume / 'trainable.safetensors', device='cpu'), strict=True)
     model.to(device=device, dtype=torch.float32)
-    ddp = DistributedDataParallel(model, device_ids=[device.index], gradient_as_bucket_view=config.runtime.ddp_bucket_view)
+    model.dit.set_base_trainable(enabled)
+    if config.model.xut.block_compile and device.type == 'cuda':
+        model.dit.compile_blocks()
+    ddp = wrap_ddp(model, config, device)
     qwen = FrozenQwenTextEncoder(root / config.paths.qwen_dir, config.model.qwen, config.model.connector, device)
-    vae = FrozenMageVAE(root / config.paths.mage_vae_file, device)
+    vae = load_vae(config, root, device)
     optimizer = HybridCMuon(model.dit, model.connector, config.optim)
     scaler = torch.amp.GradScaler('cuda', init_scale=64.0, growth_interval=2000,
                                   enabled=(config.runtime.precision == 'fp16'))
     torch.manual_seed(config.runtime.seed + rank)
-    return Run(device, model, ddp, qwen, vae, optimizer, scaler)
+    return Run(device, model, ddp, qwen, vae, optimizer, scaler, enabled, contract)
 
 
 def flow_inputs(clean: torch.Tensor, mean: float, std: float) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
@@ -123,6 +179,7 @@ def marker() -> torch.cuda.Event:
 
 def optimizer_update(run: Run, source: Iterator[PreparedMicroBatch], config: TrainConfig, step: int,
                      timed: bool, prompts: list[str]) -> Update:
+    enter_update_stage(run, config, step - 1)
     run.optimizer.zero_grad(set_to_none=True)
     clear_qk_logits(run.model.dit)
     set_cosine_lr(run.optimizer, config.optim, step)
@@ -212,7 +269,8 @@ def checkpoint_save(run: Run, output: Path, step: int, rank: int, world: int, pr
     if rank == 0:
         try:
             state = TrainerState(step=step, optimizer=run.optimizer.state_dict(), scaler=run.scaler.state_dict(),
-                                 rng=states, reservoir=prompts, reservoir_seen=seen, reservoir_rng=rng.getstate())
+                                 rng=states, reservoir=prompts, reservoir_seen=seen, reservoir_rng=rng.getstate(),
+                                 resume_contract=run.resume_contract)
             write_checkpoint(run.model, state, target)
             prune_checkpoints(parent, keep_last)
         except OSError as error:
@@ -223,8 +281,8 @@ def checkpoint_save(run: Run, output: Path, step: int, rank: int, world: int, pr
     return target
 
 
-def checkpoint_load(run: Run, path: Path, rank: int) -> TrainerState:
-    state = read_trainer_state(path)
+def checkpoint_load(run: Run, path: Path, rank: int, state: TrainerState | None = None) -> TrainerState:
+    state = read_trainer_state(path) if state is None else state
     run.optimizer.load_state_dict(state['optimizer'])
     run.scaler.load_state_dict(state['scaler'])
     if rank < len(state['rng']):
@@ -257,18 +315,25 @@ def main() -> None:
     parser.add_argument('--grad-accum-steps', type=int)
     parser.add_argument('--sds-socket', type=Path)
     parser.add_argument('--output-dir', type=Path)
-    parser.add_argument('--compile', action=argparse.BooleanOptionalAction)
+    parser.add_argument('--compile', action=argparse.BooleanOptionalAction,
+                        help='Override XUT compilation; --no-compile disables pointwise and block compilation')
     parser.add_argument('--save-last', action='store_true')
     parser.add_argument('--sample-last', action='store_true')
+    parser.add_argument('--initial-preview-prompt', action='append', default=[],
+                        help='Use fixed prompts for previews, including step 0; repeat to add prompts')
     parser.add_argument('--log-every-step', action='store_true')
     parser.add_argument('--swanlab-mode', choices=('online', 'offline', 'disabled'))
     args = parser.parse_args()
+    if args.initial_preview_prompt and (args.resume is not None or any(not p.strip() for p in args.initial_preview_prompt)):
+        parser.error('--initial-preview-prompt requires a fresh run and nonempty prompts')
     root = args.project_root.resolve()
     config = load_train_config(root / args.config)
     config = replace(config, paths=replace(config.paths, sds_socket=args.sds_socket or config.paths.sds_socket,
                                           output_dir=args.output_dir or config.paths.output_dir))
     if args.compile is not None:
-        config = replace(config, model=replace(config.model, xut=replace(config.model.xut, compile=args.compile)))
+        xut = replace(config.model.xut, compile=args.compile,
+                      block_compile=args.compile and config.model.xut.block_compile)
+        config = replace(config, model=replace(config.model, xut=xut))
     output = root / config.paths.output_dir
     resume = root / args.resume if args.resume is not None else None
     stop_step = config.optim.max_steps if args.stop_step is None else args.stop_step
@@ -277,12 +342,13 @@ def main() -> None:
     device, rank, world = setup()
     try:
         config = batch_overrides(config, args.micro_batch_size, args.grad_accum_steps, world)
-        run = create_run(config, root, resume, device, rank)
+        state = read_trainer_state(resume) if resume is not None else None
+        run = create_run(config, root, resume, device, rank, state)
         reservoir: list[str] = []
         rng = random.Random(config.runtime.seed)
         step, seen = 0, 0
         if resume is not None:
-            state = checkpoint_load(run, resume, rank)
+            state = checkpoint_load(run, resume, rank, state)
             step, seen, reservoir = state['step'], state['reservoir_seen'], state['reservoir']
             rng.setstate(state['reservoir_rng'])
             del state
@@ -317,13 +383,24 @@ def main() -> None:
                 print(json.dumps({'event': 'start', 'resume_step': step, 'global_batch': config.optim.global_batch_size,
                                   'micro': config.optim.micro_batch_size, 'accum': config.optim.grad_accum_steps,
                                   'precision': config.runtime.precision, 'grad_scaler': run.scaler.is_enabled(),
+                                  'base_trainable': run.base_trainable, 'freeze_base_steps': config.optim.freeze_base_steps,
+                                  'attention_stat': 'max softmax LSE on HIP FlashAttention; max logit in fallback',
                                   'data_stream': 'live SDS; worker buffers are not restored'}), flush=True)
+            if args.initial_preview_prompt:
+                if rank == 0:
+                    grid = save_preview(run.model.dit, run.model.connector, run.qwen, run.vae,
+                                        args.initial_preview_prompt, config, root, output, 0, device)
+                    print(f'PREVIEW {grid}', flush=True)
+                dist.barrier()
             source = CudaPrefetcher(make_loader(config, root, rank, world, ()), device)
             failed = 0
             while step < stop_step:
                 tick = perf_counter()
                 prompts: list[str] = []
+                was_trainable = run.base_trainable
                 update = optimizer_update(run, source, config, step + 1, False, prompts)
+                if rank == 0 and run.base_trainable != was_trainable:
+                    print(json.dumps({'event': 'unfreeze_base', 'next_step': step + 1}), flush=True)
                 if not update.applied:
                     failed += 1
                     if rank == 0:
@@ -350,7 +427,8 @@ def main() -> None:
                         lrs = {group['name']: group['lr'] for group in run.optimizer.param_groups}
                         metrics.update(lr_xut_cmuon=lrs['xut_cmuon'], lr_xut_adamw=lrs['xut_adamw'],
                                        lr_latent_io=lrs['latent_io_adamw'], lr_connector=lrs['connector_adamw'])
-                        record = json.dumps({'event': 'step', 'step': step, **metrics}, allow_nan=False)
+                        metrics.update({f'lr_{name}': lrs[name] for name in ('inserted_cmuon', 'inserted_adamw', 'ctx_proj_adamw') if name in lrs})
+                        record = json.dumps({'event': 'step', 'step': step, 'base_trainable': run.base_trainable, **metrics}, allow_nan=False)
                         with (output / 'metrics.jsonl').open('a', encoding='utf-8') as metrics_file:
                             metrics_file.write(record + '\n')
                         print(record, flush=True)
@@ -366,8 +444,8 @@ def main() -> None:
                         print(f'CHECKPOINT {checkpoint}', flush=True)
                 if sample:
                     if rank == 0:
-                        grid = save_preview(run.model.dit, run.model.connector, run.qwen, run.vae, reservoir,
-                                            config, root, output, step, device)
+                        grid = save_preview(run.model.dit, run.model.connector, run.qwen, run.vae,
+                                            args.initial_preview_prompt or reservoir, config, root, output, step, device)
                         print(f'PREVIEW {grid}', flush=True)
                         if swan is not None:
                             swan.log({'samples/grid': swan.Image(str(grid))}, step=step)

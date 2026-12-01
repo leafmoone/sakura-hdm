@@ -74,7 +74,8 @@ class FrozenQwenTextEncoder(nn.Module):
         if not lengths or min(lengths) < 1:
             raise ValueError('Qwen requires positive caption lengths')
         device, max_len = input_ids.device, max(lengths)
-        packed = self.use_varlen and attention_mask is None
+        flat = attention_mask is None
+        packed = self.use_varlen and flat and len(lengths) > 1
         gathered: torch.Tensor | None = None
         position_ids: torch.Tensor | None = None
         flash: dict[str, torch.Tensor | int] = {}
@@ -83,8 +84,12 @@ class FrozenQwenTextEncoder(nn.Module):
                 raise ValueError('Packed Qwen requires 1D input IDs matching the caption lengths')
             cu = torch.tensor(tuple(accumulate(lengths, initial=0)), dtype=torch.int32).to(device, non_blocking=True)
             position_ids = torch.tensor([i for length in lengths for i in range(length)], dtype=torch.long).to(device, non_blocking=True)[None]
-            flash = dict(cu_seq_lens_q=cu, cu_seq_lens_k=cu, max_seqlen_q=max_len, max_seqlen_k=max_len)
+            flash = dict(cu_seq_lens_q=cu, cu_seq_lens_k=cu, max_length_q=max_len, max_length_k=max_len)
             input_ids = input_ids[None]
+        elif flat and len(lengths) == 1:
+            if input_ids.shape not in ((max_len,), (1, max_len)):
+                raise ValueError('Single Qwen sequence must match its caption length')
+            input_ids = input_ids.reshape(1, max_len)
         else:
             gathered = flat_token_indices(lengths, max_len, device)
             if attention_mask is None:

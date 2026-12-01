@@ -16,7 +16,8 @@ import torch.distributed as dist
 
 from sakura_hdm.config import load_train_config
 from sakura_hdm.data import CudaPrefetcher, make_loader
-from scripts.train import Update, batch_overrides, create_run, optimizer_update, setup
+from scripts.train import (Update, batch_overrides, checkpoint_load, create_run, optimizer_update,
+                           read_trainer_state, setup)
 
 
 def cached_tars(roots: list[Path], seed: int, max_tars: int) -> tuple[Path, ...]:
@@ -54,31 +55,53 @@ def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--project-root', type=Path, required=True)
     parser.add_argument('--config', type=Path, required=True)
+    parser.add_argument('--resume', type=Path, help='Benchmark from a checkpoint at its absolute step')
+    parser.add_argument('--stage', choices=('A', 'B'), help='Select a synthetic cold-start stage without --resume')
     parser.add_argument('--cache', type=Path, action='append', required=True)
     parser.add_argument('--micro-batch-size', type=int, required=True)
     parser.add_argument('--grad-accum-steps', type=int)
-    parser.add_argument('--compile', action=argparse.BooleanOptionalAction)
+    parser.add_argument('--compile', action=argparse.BooleanOptionalAction,
+                        help='Override XUT compilation; --no-compile disables pointwise and block compilation')
+    parser.add_argument('--block-compile', action=argparse.BooleanOptionalAction,
+                        help='Override whole-block XUT compilation without changing the pointwise setting')
+    parser.add_argument('--vae-compile', action=argparse.BooleanOptionalAction,
+                        help='Override static EQ-SDXL encoder compilation; disable for variable ARB shapes')
+    parser.add_argument('--powlu-checkpoint', action=argparse.BooleanOptionalAction)
+    parser.add_argument('--gradient-checkpointing', action=argparse.BooleanOptionalAction)
     parser.add_argument('--max-tars', type=int, default=64)
     parser.add_argument('--replay-workers', type=int, help='Override CPU fixture preparation workers per rank')
     parser.add_argument('--timed-updates', type=int, choices=(1, 2), default=2)
     args = parser.parse_args()
+    if args.resume is not None and args.stage is not None:
+        parser.error('--resume and --stage cannot be combined')
     root = args.project_root.resolve()
     cfg = load_train_config(root / args.config)
     if args.replay_workers is not None:
         if args.replay_workers < 0:
             parser.error('--replay-workers cannot be negative')
         cfg = replace(cfg, data=replace(cfg.data, num_workers=args.replay_workers))
-    if args.compile is not None:
-        cfg = replace(cfg, model=replace(cfg.model, xut=replace(cfg.model.xut, compile=args.compile)))
+    xut = cfg.model.xut
+    overrides = {name: value for name in ('compile', 'block_compile', 'powlu_checkpoint', 'gradient_checkpointing')
+                 if (value := getattr(args, name)) is not None}
+    if args.compile is False:
+        overrides['block_compile'] = False
+    if overrides:
+        cfg = replace(cfg, model=replace(cfg.model, xut=replace(xut, **overrides)))
+    if args.vae_compile is not None:
+        cfg = replace(cfg, model=replace(cfg.model, vae=replace(cfg.model.vae, compile=args.vae_compile)))
     device, rank, world = setup()
     try:
         if world != 2:
             raise ValueError('Use torchrun --nproc_per_node=2 for the dual-device benchmark')
         cfg = batch_overrides(cfg, args.micro_batch_size, args.grad_accum_steps, world)
+        vae_compile = cfg.model.vae.kind == 'eq_sdxl' and cfg.model.vae.compile and device.type == 'cuda'
+        block_compile = cfg.model.xut.block_compile and device.type == 'cuda'
         paths = cached_tars([root / p for p in args.cache], cfg.runtime.seed, args.max_tars)
         print(json.dumps({'event': 'prepare', 'rank': rank, 'micro': cfg.optim.micro_batch_size,
-                          'accum': cfg.optim.grad_accum_steps, 'compile': cfg.model.xut.compile, 'precision': cfg.runtime.precision,
-                          'tars': len(paths)}), flush=True)
+                          'accum': cfg.optim.grad_accum_steps, 'compile': cfg.model.xut.compile,
+                          'block_compile': block_compile, 'precision': cfg.runtime.precision,
+                          'vae_compile': vae_compile, 'block_checkpoint': cfg.model.xut.gradient_checkpointing,
+                          'powlu_checkpoint': cfg.model.xut.powlu_checkpoint, 'tars': len(paths)}), flush=True)
         loader = make_loader(cfg, root, rank, world, paths)
         batches = list(islice(loader, cfg.optim.grad_accum_steps))
         del loader
@@ -87,11 +110,23 @@ def main() -> None:
         print(json.dumps({'event': 'replay_ready', 'rank': rank, 'length_min': min(min(b.lengths) for b in batches),
                           'length_max': max(max(b.lengths) for b in batches),
                           'length_mean': sum(sum(b.lengths) for b in batches) / (len(batches) * cfg.optim.micro_batch_size)}), flush=True)
-        run = create_run(cfg, root, None, device, rank)
+        resume = root / args.resume if args.resume is not None else None
+        state = read_trainer_state(resume) if resume is not None else None
+        completed = state['step'] if state is not None else cfg.optim.freeze_base_steps if args.stage == 'B' else 0
+        stage = 'B' if completed >= cfg.optim.freeze_base_steps else 'A'
+        if args.stage is not None and stage != args.stage:
+            raise ValueError(f'Stage {args.stage} is not enabled for this configuration')
+        end = completed + 1 + args.timed_updates
+        if end > cfg.optim.max_steps or (stage == 'A' and end > cfg.optim.freeze_base_steps):
+            raise ValueError('Timed replay would cross the stage boundary or training horizon; use another checkpoint')
+        run = create_run(cfg, root, resume, device, rank, state, completed_step=completed)
+        if resume is not None:
+            checkpoint_load(run, resume, rank, state)
+        del state
         source = CudaPrefetcher(cycle(batches), device)
         torch.cuda.reset_peak_memory_stats(device)
         for _ in range(12):
-            if optimizer_update(run, source, cfg, 1, False, []).applied:
+            if optimizer_update(run, source, cfg, completed + 1, False, []).applied:
                 break
         else:
             raise FloatingPointError('Replay could not warm one successful optimizer update')
@@ -101,7 +136,7 @@ def main() -> None:
                           'peak_reserved_gib': torch.cuda.max_memory_reserved(device) / 2**30}), flush=True)
         totals = [0.0] * 5
         walls: list[float] = []
-        for step in range(2, 2 + args.timed_updates):
+        for step in range(completed + 2, end + 1):
             begin = perf_counter()
             result = optimizer_update(run, source, cfg, step, True, [])
             torch.cuda.synchronize(device)
@@ -123,7 +158,11 @@ def main() -> None:
             names = ('vae_sec', 'qwen_mcp_sec', 'xut_fwd_sec', 'bwd_sec', 'optim_sec')
             print(json.dumps({'event': 'replay_result', 'micro': cfg.optim.micro_batch_size,
                               'accum': cfg.optim.grad_accum_steps, 'global_batch': cfg.optim.global_batch_size,
-                              'compile': cfg.model.xut.compile, 'timed_updates': args.timed_updates,
+                              'compile': cfg.model.xut.compile, 'block_compile': block_compile,
+                              'vae_compile': vae_compile, 'timed_updates': args.timed_updates,
+                              'stage': stage, 'start_step': completed, 'resumed': resume is not None,
+                              'block_checkpoint': cfg.model.xut.gradient_checkpointing,
+                              'powlu_checkpoint': cfg.model.xut.powlu_checkpoint,
                               'sec_per_step': slow[5] / args.timed_updates,
                               'images_per_second': args.timed_updates * cfg.optim.global_batch_size / slow[5],
                               **{key: slow[i] / args.timed_updates for i, key in enumerate(names)},

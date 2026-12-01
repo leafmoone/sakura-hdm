@@ -1,7 +1,8 @@
 """Typed configuration. Relative paths are interpreted only at the run entry point."""
-from dataclasses import dataclass, fields, is_dataclass
+from dataclasses import MISSING, dataclass, fields, is_dataclass
 import math
 from pathlib import Path
+from types import UnionType
 from typing import TypeVar, cast, get_args, get_origin, get_type_hints
 
 import yaml
@@ -11,9 +12,10 @@ import yaml
 class Paths:
     qwen_dir: Path
     xut_init_dir: Path
-    mage_vae_file: Path
     sds_socket: Path
     output_dir: Path
+    mage_vae_file: Path | None = None
+    eq_sdxl_vae_dir: Path | None = None
 
 
 @dataclass(frozen=True)
@@ -33,6 +35,7 @@ class ConnectorConfig:
     output_dim: int
     norm_eps: float
     bias: bool
+    init_std: float | None = None
 
 
 @dataclass(frozen=True)
@@ -40,6 +43,8 @@ class VaeConfig:
     dtype: str
     latent_channels: int
     downsample_factor: int
+    kind: str = 'mage_flow'
+    compile: bool = False
 
 
 @dataclass(frozen=True)
@@ -60,6 +65,15 @@ class XutConfig:
     post_tread_depth: int
     compile: bool
     gradient_checkpointing: bool
+    official_residual: bool = False
+    official_skip: bool = False
+    official_unpatch: bool = False
+    clamp_adaln_gate: bool = True
+    base_enc_blocks: int | None = None
+    base_dec_blocks: int | None = None
+    powlu_checkpoint: bool = True
+    init_mode: str = 'widen'
+    block_compile: bool = False
 
 
 @dataclass(frozen=True)
@@ -126,6 +140,7 @@ class DataConfig:
     no_upscale: bool
     arb: ArbConfig
     transparent_background: TransparentConfig
+    aspect_mode: str = 'linear'
 
 
 @dataclass(frozen=True)
@@ -140,6 +155,9 @@ class PeakLrs:
     xut_adamw: float
     latent_io_adamw: float
     connector_adamw: float
+    inserted_cmuon: float | None = None
+    inserted_adamw: float | None = None
+    ctx_proj_adamw: float | None = None
 
 
 @dataclass(frozen=True)
@@ -156,6 +174,7 @@ class OptimConfig:
     eps: float
     cmuon_momentum: float
     peak_lrs: PeakLrs
+    freeze_base_steps: int = 0
 
 
 @dataclass(frozen=True)
@@ -191,10 +210,16 @@ T = TypeVar('T')
 def _parse(kind: type[T], value: object, key: str) -> T:
     if is_dataclass(kind):
         hints = get_type_hints(kind)
-        if not isinstance(value, dict) or value.keys() != hints.keys():
-            actual = set(value) if isinstance(value, dict) else set()
-            raise ValueError(f'{key}: missing {sorted(hints.keys() - actual)}; unexpected {sorted(map(str, actual - hints.keys()))}')
-        return kind(**{name: _parse(hint, value[name], f'{key}.{name}') for name, hint in hints.items()})
+        required = {f.name for f in fields(kind) if f.default is MISSING and f.default_factory is MISSING}
+        actual = set(value) if isinstance(value, dict) else set()
+        if not isinstance(value, dict) or required - actual or actual - hints.keys():
+            raise ValueError(f'{key}: missing {sorted(required - actual)}; unexpected {sorted(map(str, actual - hints.keys()))}')
+        return kind(**{name: _parse(hints[name], item, f'{key}.{name}') for name, item in value.items()})
+    if get_origin(kind) is UnionType and type(None) in get_args(kind):
+        if value is None:
+            return cast(T, None)
+        inner, = (t for t in get_args(kind) if t is not type(None))
+        return _parse(inner, value, key)
     if get_origin(kind) is tuple and isinstance(value, list):
         args = get_args(kind)
         if args[-1] is Ellipsis:
@@ -224,8 +249,23 @@ def load_train_config(config_path: Path) -> TrainConfig:
     _check(m.qwen.attn_implementation in ('flash_attention_2', 'sdpa', 'eager') and 1 <= m.qwen.max_tokens <= 512, 'Invalid Qwen attention or token limit')
     _check(c.num_layers == len(c.layer_indices) == len(set(c.layer_indices)) == 4 and all(-24 <= i < 0 for i in c.layer_indices), 'Connector requires four distinct negative Qwen layer indices')
     _check(c.input_dim == 2048 and c.output_dim == x.ctx_dim == 1024 and c.norm_eps > 0, 'Invalid connector dimensions or norm epsilon')
-    _check((m.vae.latent_channels, m.vae.downsample_factor, x.input_dim, x.patch_size) == (128, 16, 128, 1), 'Expected 128-channel 16x VAE and patch size 1')
-    _check((x.dim, x.heads, x.dim_head, x.mlp_dim, x.depth, x.enc_blocks, x.dec_blocks, x.prev_tread_depth, x.post_tread_depth) == (1280, 20, 64, 4096, 4, 1, 3, 1, 3), 'Unexpected widened XUT architecture')
+    _check(c.init_std is None or c.init_std > 0, 'Connector init_std must be positive')
+    latent_geometry = (m.vae.latent_channels, m.vae.downsample_factor, x.input_dim, x.patch_size)
+    architecture = (x.dim, x.heads, x.dim_head, x.mlp_dim, x.depth, x.enc_blocks, x.dec_blocks, x.prev_tread_depth, x.post_tread_depth)
+    _check(x.init_mode in ('widen', 'depth_expand'), 'Invalid XUT init_mode')
+    if x.init_mode == 'widen':
+        _check(m.vae.kind == 'mage_flow' and config.paths.mage_vae_file is not None
+               and latent_geometry == (128, 16, 128, 1), 'Widened XUT requires the 128-channel 16x Mage VAE')
+        _check(architecture == (1280, 20, 64, 4096, 4, 1, 3, 1, 3)
+               and x.base_enc_blocks is None and x.base_dec_blocks is None, 'Unexpected widened XUT architecture')
+    else:
+        _check(m.vae.kind == 'eq_sdxl' and config.paths.eq_sdxl_vae_dir is not None
+               and latent_geometry == (4, 8, 4, 2), 'Native XUT requires the 4-channel 8x EQ-SDXL VAE')
+        _check(architecture == (1024, 16, 64, 3072, 4, 2, 5, 1, 3)
+               and (x.base_enc_blocks, x.base_dec_blocks) == (1, 3), 'Unexpected depth-expanded XUT architecture')
+        _check(x.official_residual and x.official_skip and x.official_unpatch and not x.clamp_adaln_gate,
+               'Depth expansion requires the official residual, skip and unpatch behavior without AdaLN clamps')
+    _check(d.aspect_mode in ('linear', 'log_target'), 'Invalid aspect_mode')
     _check(x.powlu_m > 0 and 0 <= x.tread_dropout < 1, 'Invalid XUT activation or TREAD rate')
     alignment = m.vae.downsample_factor * x.patch_size
     _check(d.crop_alignment == alignment and all(edge > 0 and edge % alignment == 0 for edge in d.resolution),
@@ -245,6 +285,7 @@ def load_train_config(config_path: Path) -> TrainConfig:
     _check(config.flow.logit_std > 0, 'Flow logit standard deviation must be positive')
     _check(min(o.global_batch_size, o.micro_batch_size, o.grad_accum_steps, o.max_steps, o.eps, o.grad_clip) > 0, 'Batch sizes, max_steps, eps, and gradient clip must be positive')
     _check(0 <= o.warmup_steps <= o.max_steps and 0 <= o.min_lr_ratio <= 1 and o.weight_decay >= 0 and all(0 <= v < 1 for v in (*o.betas, o.cmuon_momentum)), 'Invalid optimizer/schedule hyperparameters')
-    _check(all(getattr(o.peak_lrs, f.name) > 0 for f in fields(o.peak_lrs)), 'Peak LRs must be positive')
+    _check(0 <= o.freeze_base_steps < o.max_steps, 'freeze_base_steps must be within the training horizon')
+    _check(all(v is None or v > 0 for v in (getattr(o.peak_lrs, f.name) for f in fields(o.peak_lrs))), 'Peak LRs must be positive')
     _check(r.seed >= 0 and r.swanlab_mode in ('offline', 'online', 'disabled') and r.sample_count == 6 and r.sample_cfg >= 0 and min(r.log_every_steps, r.save_every_steps, r.keep_last_checkpoints, r.sample_every_steps, r.sample_steps) > 0, 'Invalid logging/checkpoint/preview policy')
     return config

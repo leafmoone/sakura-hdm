@@ -17,7 +17,8 @@ class SimpleTokenConnector(nn.Module):
             self.register_buffer('layer_weights', torch.full((config.num_layers,), 1 / config.num_layers))
         self.norm_weight = nn.Parameter(torch.ones(config.input_dim))
         self.proj = nn.Linear(config.input_dim, config.output_dim, bias=config.bias)
-        nn.init.trunc_normal_(self.proj.weight, std=1 / math.sqrt(config.input_dim))
+        std = 1 / math.sqrt(config.input_dim) if config.init_std is None else config.init_std
+        nn.init.trunc_normal_(self.proj.weight, std=std)
         if self.proj.bias is not None:
             nn.init.zeros_(self.proj.bias)
 

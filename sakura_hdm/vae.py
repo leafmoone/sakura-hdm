@@ -1,20 +1,22 @@
-"""Local Mage-VAE architecture and frozen inference wrapper.
+"""Frozen local Mage-Flow and EQ-SDXL autoencoders.
 
-The module implements the checkpoint structure released by Microsoft Mage at
-commit 8c94a0ac905167f40b05b09332b78752b7f9fbef. It intentionally supports only
-the locally prepared safetensors checkpoint used by SakuraMoon.
+Mage loads SakuraMoon's locally prepared Microsoft Mage checkpoint. EQ-SDXL
+loads the published AutoencoderKL config and parameter layout directly.
 """
 
 from __future__ import annotations
 
+import json
 import math
 from pathlib import Path
-from typing import cast
+from typing import Protocol, cast
 
 import torch
 import torch.nn.functional as F
 from safetensors.torch import load_file  # pyright: ignore[reportUnknownVariableType]
 from torch import nn
+
+from .config import TrainConfig
 
 def _silu(tensor: torch.Tensor) -> torch.Tensor:
     return tensor * torch.sigmoid(tensor)
@@ -541,4 +543,223 @@ class FrozenMageVAE(nn.Module):
             raise ValueError('Mage latent input must be float32')
         with torch.autocast(latents_fp32.device.type, enabled=False):
             image = self.model.decode(latents_fp32.to(torch.bfloat16))
-            return image.float().clamp_(-1, 1).add_(1).mul_(127.5).round_().to(torch.uint8).permute(0, 2, 3, 1).contiguous()
+            return pixels_to_uint8(image)
+
+
+def pixels_to_uint8(image: torch.Tensor) -> torch.Tensor:
+    return image.float().clamp(-1, 1).add_(1).mul_(127.5).round_().to(torch.uint8).permute(0, 2, 3, 1).contiguous()
+
+
+class FrozenVae(Protocol):
+    def encode_uint8_to_fp32(self, pixels_uint8: torch.Tensor) -> torch.Tensor: ...
+
+    def decode_fp32_to_uint8(self, latents_fp32: torch.Tensor) -> torch.Tensor: ...
+
+
+class _EqResnet(nn.Module):
+    def __init__(self, cin: int, cout: int, groups: int) -> None:
+        super().__init__()
+        self.norm1 = nn.GroupNorm(groups, cin, eps=1e-6)
+        self.conv1 = nn.Conv2d(cin, cout, 3, padding=1)
+        self.norm2 = nn.GroupNorm(groups, cout, eps=1e-6)
+        self.conv2 = nn.Conv2d(cout, cout, 3, padding=1)
+        self.conv_shortcut = nn.Conv2d(cin, cout, 1) if cin != cout else nn.Identity()
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        h = self.conv1(F.silu(self.norm1(x)))
+        h = self.conv2(F.silu(self.norm2(h)))
+        return self.conv_shortcut(x) + h
+
+
+class _EqAttention(nn.Module):
+    def __init__(self, channels: int, groups: int) -> None:
+        super().__init__()
+        self.group_norm = nn.GroupNorm(groups, channels, eps=1e-6)
+        self.to_q = nn.Linear(channels, channels)
+        self.to_k = nn.Linear(channels, channels)
+        self.to_v = nn.Linear(channels, channels)
+        self.to_out = nn.ModuleList((nn.Linear(channels, channels), nn.Dropout(0.0)))
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        seq = self.group_norm(x).flatten(2).transpose(1, 2)
+        # AutoencoderKL's mid-block uses one head of width `channels`.
+        q, k, v = (proj(seq).unsqueeze(1) for proj in (self.to_q, self.to_k, self.to_v))
+        h = F.scaled_dot_product_attention(q, k, v).squeeze(1)
+        return x + self.to_out[1](self.to_out[0](h)).transpose(1, 2).reshape_as(x)
+
+
+class _EqMid(nn.Module):
+    def __init__(self, channels: int, groups: int, attention: bool) -> None:
+        super().__init__()
+        self.resnets = nn.ModuleList(_EqResnet(channels, channels, groups) for _ in range(2))
+        self.attentions = nn.ModuleList([_EqAttention(channels, groups)] if attention else [])
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        x = self.resnets[0](x)
+        for attention in self.attentions:
+            x = attention(x)
+        return self.resnets[1](x)
+
+
+class _EqDownsample(nn.Module):
+    def __init__(self, channels: int) -> None:
+        super().__init__()
+        self.conv = nn.Conv2d(channels, channels, 3, stride=2)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        return self.conv(F.pad(x, (0, 1, 0, 1)))
+
+
+class _EqUpsample(nn.Module):
+    def __init__(self, channels: int) -> None:
+        super().__init__()
+        self.conv = nn.Conv2d(channels, channels, 3, padding=1)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        return self.conv(F.interpolate(x, scale_factor=2.0, mode='nearest'))
+
+
+class _EqDown(nn.Module):
+    def __init__(self, cin: int, cout: int, layers: int, groups: int, down: bool) -> None:
+        super().__init__()
+        self.resnets = nn.ModuleList(_EqResnet(cin if i == 0 else cout, cout, groups) for i in range(layers))
+        self.downsamplers = nn.ModuleList([_EqDownsample(cout)] if down else [])
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        for block in self.resnets:
+            x = block(x)
+        for downsample in self.downsamplers:
+            x = downsample(x)
+        return x
+
+
+class _EqUp(nn.Module):
+    def __init__(self, cin: int, cout: int, layers: int, groups: int, up: bool) -> None:
+        super().__init__()
+        self.resnets = nn.ModuleList(_EqResnet(cin if i == 0 else cout, cout, groups) for i in range(layers))
+        self.upsamplers = nn.ModuleList([_EqUpsample(cout)] if up else [])
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        for block in self.resnets:
+            x = block(x)
+        for upsample in self.upsamplers:
+            x = upsample(x)
+        return x
+
+
+class _EqEncoder(nn.Module):
+    def __init__(self, widths: tuple[int, ...], layers: int, groups: int, attention: bool) -> None:
+        super().__init__()
+        self.conv_in = nn.Conv2d(3, widths[0], 3, padding=1)
+        self.down_blocks = nn.ModuleList(_EqDown(widths[max(0, i - 1)], c, layers, groups, i < len(widths) - 1)
+                                         for i, c in enumerate(widths))
+        self.mid_block = _EqMid(widths[-1], groups, attention)
+        self.conv_norm_out = nn.GroupNorm(groups, widths[-1], eps=1e-6)
+        self.conv_out = nn.Conv2d(widths[-1], 8, 3, padding=1)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        x = self.conv_in(x)
+        for block in self.down_blocks:
+            x = block(x)
+        return self.conv_out(F.silu(self.conv_norm_out(self.mid_block(x))))
+
+
+class _EqDecoder(nn.Module):
+    def __init__(self, widths: tuple[int, ...], layers: int, groups: int, attention: bool) -> None:
+        super().__init__()
+        widths = widths[::-1]
+        self.conv_in = nn.Conv2d(4, widths[0], 3, padding=1)
+        self.mid_block = _EqMid(widths[0], groups, attention)
+        self.up_blocks = nn.ModuleList(_EqUp(widths[max(0, i - 1)], c, layers + 1, groups, i < len(widths) - 1)
+                                       for i, c in enumerate(widths))
+        self.conv_norm_out = nn.GroupNorm(groups, widths[-1], eps=1e-6)
+        self.conv_out = nn.Conv2d(widths[-1], 3, 3, padding=1)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        x = self.mid_block(self.conv_in(x))
+        for block in self.up_blocks:
+            x = block(x)
+        return self.conv_out(F.silu(self.conv_norm_out(x)))
+
+
+class EqSdxlVae(nn.Module):
+    """Frozen EQ-SDXL AutoencoderKL with deterministic posterior-mean encoding."""
+
+    def __init__(self, config: dict[str, object]) -> None:
+        super().__init__()
+        widths = cast(list[int], config['block_out_channels'])
+        layers, groups = cast(int, config['layers_per_block']), cast(int, config['norm_num_groups'])
+        attention = cast(bool, config.get('mid_block_add_attention', True))
+        if (config.get('_class_name') != 'AutoencoderKL' or config.get('act_fn') != 'silu'
+                or (config['in_channels'], config['out_channels'], config['latent_channels']) != (3, 3, 4)
+                or len(widths) != 4 or groups <= 0 or layers <= 0 or any(c <= 0 or c % groups for c in widths)
+                or config['down_block_types'] != ['DownEncoderBlock2D'] * 4
+                or config['up_block_types'] != ['UpDecoderBlock2D'] * 4
+                or not config.get('use_quant_conv', True) or not config.get('use_post_quant_conv', True)):
+            raise ValueError('Unsupported EQ-SDXL AutoencoderKL architecture')
+        mean, std = config.get('latents_mean'), config.get('latents_std')
+        if (not isinstance(mean, (list, tuple)) or not isinstance(std, (list, tuple)) or len(mean) != 4 or len(std) != 4
+                or any(type(v) not in (int, float) for v in (*mean, *std))):
+            raise ValueError('EQ-SDXL requires four numeric latent means and standard deviations')
+        mu, sigma = (torch.tensor(values, dtype=torch.float32, device='cpu') for values in (mean, std))
+        if not (mu.isfinite() & sigma.isfinite() & (sigma > 0)).all():
+            raise ValueError('EQ-SDXL latent means and stds must be finite, with positive stds')
+        self.register_buffer('latents_mean', mu.view(1, 4, 1, 1), persistent=False)
+        self.register_buffer('latents_std', sigma.view(1, 4, 1, 1), persistent=False)
+        self.encoder = _EqEncoder(tuple(widths), layers, groups, attention)
+        self.decoder = _EqDecoder(tuple(widths), layers, groups, attention)
+        self.quant_conv = nn.Conv2d(8, 8, 1)
+        self.post_quant_conv = nn.Conv2d(4, 4, 1)
+        self.requires_grad_(False).eval()
+
+    @classmethod
+    def from_pretrained(cls, directory: Path, device: torch.device, *, compile_encoder: bool = False) -> EqSdxlVae:
+        config = json.loads((directory / 'config.json').read_text(encoding='utf-8'))
+        with torch.device('meta'):
+            vae = cls(config)
+        state = load_file(directory / 'diffusion_pytorch_model.safetensors', device='cpu')
+        vae.load_state_dict(state, strict=True, assign=True)
+        del state
+        # Cast the weights, never the channel statistics, to BF16.
+        for module in vae.children():
+            module.to(device=device, dtype=torch.bfloat16)
+        vae.to(device=device)
+        if compile_encoder and device.type == 'cuda':
+            vae.encoder.compile(mode='default', dynamic=False)
+        return vae
+
+    def train(self, mode: bool = True) -> EqSdxlVae:
+        return super().train(False)
+
+    def normalize(self, mu: torch.Tensor) -> torch.Tensor:
+        return (mu.float() - self.latents_mean) / self.latents_std
+
+    def denormalize(self, latents: torch.Tensor) -> torch.Tensor:
+        return latents.float() * self.latents_std + self.latents_mean
+
+    @torch.no_grad()
+    def encode_uint8_to_fp32(self, pixels_uint8: torch.Tensor) -> torch.Tensor:
+        if pixels_uint8.dtype != torch.uint8:
+            raise ValueError('EQ-SDXL pixel input must be uint8')
+        with torch.autocast(pixels_uint8.device.type, enabled=False):
+            pixels = pixels_uint8.float().div_(127.5).sub_(1).to(self.encoder.conv_in.weight.dtype)
+            mean, _ = self.quant_conv(self.encoder(pixels)).chunk(2, dim=1)
+            return self.normalize(mean)
+
+    @torch.no_grad()
+    def decode_fp32_to_uint8(self, latents_fp32: torch.Tensor) -> torch.Tensor:
+        if latents_fp32.dtype != torch.float32:
+            raise ValueError('EQ-SDXL latent input must be float32')
+        with torch.autocast(latents_fp32.device.type, enabled=False):
+            latents = self.denormalize(latents_fp32).to(self.decoder.conv_in.weight.dtype)
+            return pixels_to_uint8(self.decoder(self.post_quant_conv(latents)))
+
+
+def load_vae(config: TrainConfig, root: Path, device: torch.device) -> FrozenVae:
+    paths, kind = config.paths, config.model.vae.kind
+    if kind == 'eq_sdxl' and paths.eq_sdxl_vae_dir is not None:
+        return EqSdxlVae.from_pretrained(root / paths.eq_sdxl_vae_dir, device,
+                                        compile_encoder=config.model.vae.compile)
+    if kind == 'mage_flow' and paths.mage_vae_file is not None:
+        return FrozenMageVAE(root / paths.mage_vae_file, device)
+    raise ValueError(f'No VAE checkpoint configured for {kind}')

@@ -1,3 +1,4 @@
+import json
 from pathlib import Path
 import random
 
@@ -6,9 +7,9 @@ import torch
 from torch import nn
 
 from .config import TrainConfig
-from .data import load_tokenizer, make_cropped_pos, pack_sequences, padding_id, tokenize_prompt
+from .data import image_aspect, load_tokenizer, make_cropped_pos, pack_sequences, padding_id, tokenize_prompt
 from .text_encoder import FrozenQwenTextEncoder
-from .vae import FrozenMageVAE
+from .vae import FrozenVae
 
 
 def reservoir_add(reservoir: list[str], prompts: list[str], seen: int, capacity: int, rng: random.Random) -> int:
@@ -26,7 +27,7 @@ def reservoir_add(reservoir: list[str], prompts: list[str], seen: int, capacity:
 
 
 @torch.inference_mode()
-def save_preview(dit: nn.Module, connector: nn.Module, qwen: FrozenQwenTextEncoder, vae: FrozenMageVAE,
+def save_preview(dit: nn.Module, connector: nn.Module, qwen: FrozenQwenTextEncoder, vae: FrozenVae,
                  prompts: list[str], config: TrainConfig, root: Path, output: Path, step: int,
                  device: torch.device) -> Path:
     count = config.runtime.sample_count
@@ -43,8 +44,10 @@ def save_preview(dit: nn.Module, connector: nn.Module, qwen: FrozenQwenTextEncod
     lat_h, lat_w = target_h // factor, target_w // factor
     token_h, token_w = lat_h // config.model.xut.patch_size, lat_w // config.model.xut.patch_size
     pos = make_cropped_pos(0, 0, token_h, token_w, token_h, token_w).to(device).expand(2 * count, -1, -1).contiguous()
-    aspect = torch.full((2 * count,), target_w / target_h, device=device, dtype=torch.float32)
-    generator = torch.Generator(device=device).manual_seed(config.runtime.seed + step)
+    ratio = image_aspect(config.data.aspect_mode, target_h, target_w, target_w / target_h)
+    aspect = torch.full((2 * count,), ratio, device=device, dtype=torch.float32)
+    seed = config.runtime.seed if config.model.xut.init_mode == 'depth_expand' else config.runtime.seed + step
+    generator = torch.Generator(device=device).manual_seed(seed)
     latents = torch.randn((count, config.model.vae.latent_channels, lat_h, lat_w), generator=generator,
                           dtype=torch.float32, device=device)
     steps, cfg = config.runtime.sample_steps, config.runtime.sample_cfg
@@ -59,6 +62,14 @@ def save_preview(dit: nn.Module, connector: nn.Module, qwen: FrozenQwenTextEncod
             with torch.autocast(device.type, dtype=amp_dtype):
                 v = dit(torch.cat((latents, latents)), t, text, lengths, pos, aspect)
             cond, uncond = v.float().chunk(2)
+            if index == 0 and config.model.xut.init_mode == 'depth_expand':
+                conditioned, unconditioned = text.split((sum(lengths[:count]), sum(lengths[count:])))
+                stats = torch.stack([x.float().square().mean().sqrt() for x in
+                                     (conditioned, unconditioned, cond, uncond, cond - uncond)]).tolist()
+                keys = ('connector_cond_rms', 'connector_uncond_rms', 'velocity_cond_rms',
+                        'velocity_uncond_rms', 'velocity_delta_rms')
+                print(json.dumps({'event': 'preview_conditioning', 'step': step,
+                                  **dict(zip(keys, stats, strict=True))}), flush=True)
             latents = latents - (uncond + cfg * (cond - uncond)) / steps
     finally:
         dit.train(was_training)
