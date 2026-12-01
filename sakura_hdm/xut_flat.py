@@ -84,18 +84,40 @@ def make_layout(img_len: int, text_lengths: tuple[int, ...], device: torch.devic
 
 
 @torch.compiler.disable
-def varlen_attention(q: torch.Tensor, k: torch.Tensor, v: torch.Tensor, layout: FlatLayout) -> torch.Tensor:
+def varlen_attention(q: torch.Tensor, k: torch.Tensor, v: torch.Tensor, layout: FlatLayout,
+                     max_logits: list[torch.Tensor] | None = None) -> torch.Tensor:
     if q.is_cuda:
         if q.dtype not in (torch.float16, torch.bfloat16):
             raise TypeError('CUDA/HIP XUT attention requires FP16 or BF16 autocast')
         from flash_attn import flash_attn_varlen_func
         # DAS backward needs dense token strides, not qkv projection views.
+        if max_logits is not None:
+            out, lse, _ = flash_attn_varlen_func(q.contiguous(), k.contiguous(), v.contiguous(),
+                                                 layout.cu_seqlens, layout.cu_seqlens, layout.max_seqlen,
+                                                 layout.max_seqlen, dropout_p=0.0, causal=False,
+                                                 return_attn_probs=True)
+            with torch.no_grad():
+                cur = lse.amax(dim=-1).float()
+                if not max_logits:
+                    max_logits.append(cur)
+                else:
+                    max_logits[0] = torch.maximum(max_logits[0], cur)
+            return out
         return flash_attn_varlen_func(q.contiguous(), k.contiguous(), v.contiguous(),
                                      layout.cu_seqlens, layout.cu_seqlens, layout.max_seqlen,
                                      layout.max_seqlen, dropout_p=0.0, causal=False)
     outputs: list[torch.Tensor] = []
+    scale = 1.0 / math.sqrt(q.shape[-1])
     for qi, ki, vi in zip(q.split(layout.lengths), k.split(layout.lengths), v.split(layout.lengths), strict=True):
-        outputs.append(F.scaled_dot_product_attention(qi.transpose(0, 1), ki.transpose(0, 1), vi.transpose(0, 1)).transpose(0, 1))
+        qh, kh, vh = qi.transpose(0, 1), ki.transpose(0, 1), vi.transpose(0, 1)
+        if max_logits is not None:
+            with torch.no_grad():
+                cur = torch.matmul(qh.float(), kh.float().transpose(-1, -2)).amax(dim=(-1, -2)) * scale
+                if not max_logits:
+                    max_logits.append(cur)
+                else:
+                    max_logits[0] = torch.maximum(max_logits[0], cur)
+        outputs.append(F.scaled_dot_product_attention(qh, kh, vh).transpose(0, 1))
     return torch.cat(outputs)
 
 
@@ -117,10 +139,12 @@ class SelfAttention(nn.Module):
         self.qkv = nn.Linear(config.dim, 3 * config.dim, bias=False)
         self.out = nn.Linear(config.dim, config.dim)
         self.rope = AxialRoPE(config)
+        self.max_logits: list[torch.Tensor] = []
 
     def forward(self, x: torch.Tensor, pos: torch.Tensor, layout: FlatLayout) -> torch.Tensor:
         q, k, v = self.qkv(x).unflatten(-1, (3, *self.head_shape)).unbind(1)
-        return self.out(varlen_attention(self.rope(q, pos), self.rope(k, pos), v, layout).flatten(1))
+        tracker = self.max_logits if self.training else None
+        return self.out(varlen_attention(self.rope(q, pos), self.rope(k, pos), v, layout, tracker).flatten(1))
 
 
 class CrossAttention(nn.Module):
@@ -131,11 +155,13 @@ class CrossAttention(nn.Module):
         self.kv = nn.Linear(config.dim, 2 * config.dim, bias=False)
         self.out = nn.Linear(config.dim, config.dim)
         self.rope = AxialRoPE(config)
+        self.max_logits: list[torch.Tensor] = []
 
     def forward(self, x: torch.Tensor, context: torch.Tensor, pos: torch.Tensor, layout: FlatLayout) -> torch.Tensor:
         q = self.q(x).unflatten(-1, self.head_shape)
         k, v = self.kv(context.to(q.dtype)).unflatten(-1, (2, *self.head_shape)).unbind(1)
-        return self.out(varlen_attention(self.rope(q, pos), self.rope(k, pos), v, layout).flatten(1))
+        tracker = self.max_logits if self.training else None
+        return self.out(varlen_attention(self.rope(q, pos), self.rope(k, pos), v, layout, tracker).flatten(1))
 
 
 class FeedForward(nn.Module):

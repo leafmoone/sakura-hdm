@@ -6,16 +6,18 @@ import re
 from typing import TypedDict, cast
 
 import torch
-from torch import nn
+from torch import nn  # type: ignore[import-not-found]
 from torch.optim import Optimizer, _functional
 
 from .config import OptimConfig
+from .xut_flat import CrossAttention, SelfAttention
 
 _GROUPS = ('xut_cmuon', 'xut_adamw', 'latent_io_adamw', 'connector_adamw')
 _BLOCK = re.compile(r'model\.(?:backbone\.(?:enc|dec)_blocks\.\d+\.\d+|(?:prev|post)_tread_trns\.blocks\.\d+)\.(.+)\.weight')
 _COUNTS = {'attn.qkv': 3, 'attn.out': 1, 'xattn.q': 1, 'xattn.kv': 2, 'xattn.out': 1, 'mlp.w12': 2, 'mlp.w3': 1}
 _SHARED_MOD_PREFIXES = ('model.time_emb.', 'model.addon_info_embs_proj.', 'model.shared_adaln_')
 _SHARED_MOD_LR_SCALE = 1.0 / 20.0
+_QK_CLIP_TAU = 200.0
 
 
 class Group(TypedDict):
@@ -60,103 +62,41 @@ def ns4(matrices: torch.Tensor) -> torch.Tensor:
     return torch.where(valid, x, 0.0)
 
 
-# Optimizer state only: inference and the model checkpoint layout do not change.
-_ZERO_AC_BUDGET = 0.05
+@torch.no_grad()
+def clear_qk_logits(dit: nn.Module) -> None:
+    for mod in dit.modules():
+        if isinstance(mod, (SelfAttention, CrossAttention)):
+            mod.max_logits.clear()
 
 
-def _mod_blocks(x: torch.Tensor, time_features: bool, widths: tuple[int, ...] = ()) -> tuple[torch.Tensor, ...]:
-    # Preserve the old four fifths in each Fourier half (one segment elsewhere).
-    view = x.unflatten(-1, (2 if time_features else 1, -1))
-    width = view.shape[-1]
-    old = 4 * width // 5
-    return view.split(widths or ((old, width - old) if old else (width,)), dim=-1)
-
-
-def _dot(x: torch.Tensor, y: torch.Tensor) -> torch.Tensor:
-    return (x * y).sum(dim=(-2, -1), keepdim=True)
-
-
-def _norm(x: torch.Tensor) -> torch.Tensor:
-    return torch.linalg.vector_norm(x, dim=(-2, -1), keepdim=True)
-
-
-def _unit(x: torch.Tensor, norm: torch.Tensor) -> torch.Tensor:
-    return x / torch.where(norm > 0, norm, 1.0)
-
-
-def _anchor_block(w: torch.Tensor, mean: torch.Tensor, row_norm: torch.Tensor,
-                  width: int) -> tuple[torch.Tensor, ...]:
-    u = _unit(mean, _norm(mean))
-    c = _dot(w, u)
-    r = _norm(w - c * u)
-    # A sphere of radius zero is a point. Give numerically degenerate AC rows
-    # a *ball*, not a minimum norm: no noise injection, but room to learn.
-    ball = r <= 1e-12 + 8 * torch.finfo(w.dtype).eps * row_norm
-    fraction = math.sqrt(w.shape[1] * w.shape[2] / width)
-    cap = row_norm.clamp_min(1 / math.sqrt(3)) * (_ZERO_AC_BUDGET * fraction)
-    return u, c, torch.where(ball, cap, r), ball
-
-
-def _mod_block_step(w: torch.Tensor, grad: torch.Tensor, m: torch.Tensor, v: torch.Tensor,
-                    anchor: tuple[torch.Tensor, ...], betas: tuple[float, float],
-                    step_size: float, sqrt_bc2: float, eps: float, transport_legacy: bool) -> None:
-    u, coeff, radius, ball = anchor
-    q = w - _dot(w, u) * u
-    q_norm = _norm(q)
-    radial = _unit(q, q_norm)
-    # load_state_dict can cast bool state to FP32 on load.
-    sphere = ball == 0
-    boundary = q_norm >= radius * (1 - 4 * torch.finfo(w.dtype).eps)
-
-    def tangent(g: torch.Tensor) -> torch.Tensor:
-        ac = g - _dot(g, u) * u
-        component = _dot(ac, radial)
-        # On a ball only remove directions whose *descent* points outwards.
-        normal = torch.where(sphere | (boundary & (component < 0)), component, 0.)
-        out = ac - normal * radial
-        # Otherwise Adam can turn projection roundoff from a purely normal input
-        # into a full-sized update. Compare per row, not to an absolute grad floor.
-        roundoff = 8 * torch.finfo(g.dtype).eps * _norm(g)
-        return torch.where(_norm(out) <= roundoff, 0., out)
-
-    b1, b2 = betas
-    g = tangent(grad)
-    if transport_legacy:
-        m.copy_(tangent(m))  # native moments are already transported at the end of each step
-    m.lerp_(g, 1 - b1)
-    v.mul_(b2).addcmul_(g, g, value=1 - b2)  # diagonal metric, not a tangent vector
-    update = tangent(m / (v.sqrt() / sqrt_bc2 + eps))
-    q.add_(update, alpha=-step_size)
-    n = _norm(q)
-    # For a regular sphere the step starts tangent: ||q + delta|| >= ||q||.
-    # Never normalize a zero/cancelled proposal into a large arbitrary vector.
-    ratio = radius / torch.where(n > 0, n, 1.)
-    q = torch.where(sphere & (n < 0.5 * radius), radial * radius,
-                    q * torch.where(sphere, ratio, ratio.clamp_max(1.)))
-    w.copy_(coeff * u + q)
-    # Store/checkpoint m in the new tangent space, not the one just left.
-    length = _norm(q)
-    radial = _unit(q, length)
-    boundary = length >= radius * (1 - 4 * torch.finfo(w.dtype).eps)
-    m.copy_(tangent(m))
-
-
-def _shared_mod_means(model: nn.Module) -> dict[nn.Parameter, torch.Tensor]:
-    # Fixed calibration distribution; not the instantaneous batch mean.
-    time, addon = model.time_emb, model.addon_info_embs_proj
-    t = torch.linspace(0.01, 0.99, 64, device=time.freqs.device, dtype=torch.float32)
-    aspect = torch.ones_like(t[:, None])
-    phase = (1000.0 * t[:, None]) * time.freqs.float()
-    features = torch.cat((phase.cos(), phase.sin()), dim=-1)
-    aspect_hidden = addon[1](addon[0](aspect))
-    te = time.proj(features) + addon[2](aspect_hidden)
-    means = {time.proj[0].weight: features.mean(0, keepdim=True),
-             addon[2].weight: aspect_hidden.mean(0, keepdim=True)}
-    for mod in (model.shared_adaln_attn, model.shared_adaln_xattn, model.shared_adaln_ffw):
-        h = mod[0](te)
-        means[mod[1].weight] = h.mean(0, keepdim=True)
-        means[mod[3].weight] = mod[2](mod[1](h)).mean(0, keepdim=True)
-    return means
+@torch.no_grad()
+def apply_qk_clip(dit: nn.Module, tau: float = _QK_CLIP_TAU) -> tuple[float, int]:
+    """Kimi K2 Muon QK-Clip: rescale W_Q and W_K per head only when max attention logit exceeds tau."""
+    attns = [m for m in dit.modules() if isinstance(m, (SelfAttention, CrossAttention))]
+    recorded = [m for m in attns if m.max_logits]
+    if not recorded:
+        return 0.0, 0
+    stacked = torch.stack([m.max_logits[0] for m in recorded])
+    if torch.distributed.is_available() and torch.distributed.is_initialized():
+        torch.distributed.all_reduce(stacked, op=torch.distributed.ReduceOp.MAX)
+    worst = float(stacked.max().item())
+    clipped_heads = 0
+    for mod, hmax in zip(recorded, stacked.unbind(0), strict=True):
+        mod.max_logits.clear()
+        over = hmax > tau
+        if not over.any():
+            continue
+        clipped_heads += int(over.sum().item())
+        gamma = (tau / hmax.clamp_min(tau)).sqrt()
+        heads, dim_head = mod.head_shape
+        if isinstance(mod, SelfAttention):
+            w = mod.qkv.weight.view(3, heads, dim_head, -1)
+            w[0].mul_(gamma[:, None, None])
+            w[1].mul_(gamma[:, None, None])
+        else:
+            mod.q.weight.view(heads, dim_head, -1).mul_(gamma[:, None, None])
+            mod.kv.weight.view(2, heads, dim_head, -1)[0].mul_(gamma[:, None, None])
+    return worst, clipped_heads
 
 
 class HybridCMuon(Optimizer):
@@ -185,62 +125,51 @@ class HybridCMuon(Optimizer):
             rows, cols = p.shape[0] // count, p.shape[1]
             by_shape[rows, cols].extend(Chunk(p, j * rows, rows) for j in range(count))
         self.by_shape = dict(by_shape)
-        self._core = dit.model
+        self._dit = dit
         self._shared = {p for n, p in dit.named_parameters() if n.startswith(_SHARED_MOD_PREFIXES)}
-        self._wide = tuple(p for p in self._shared if p.ndim == 2 and p.shape[1] > 1)
+        self.last_max_logit = 0.0
+        self.last_clipped_heads = 0
 
-    def _anchor_missing_blocks(self) -> None:
-        # Snapshot all missing anchors together, before any conditioning weights move.
-        with torch.autocast(self._core.time_emb.freqs.device.type, enabled=False):
-            for p, mean in _shared_mod_means(self._core).items():
-                st = self.state[p]
-                if 'mod_blocks' in st:
-                    continue
-                time = p is self._core.time_emb.proj[0].weight
-                row_norm = p.norm(dim=1)[:, None, None]
-                st['mod_blocks'] = tuple(_anchor_block(w, h, row_norm, p.shape[1]) for w, h in
-                                         zip(_mod_blocks(p, time), _mod_blocks(mean, time), strict=True))
-                if 'exp_avg' in st:
-                    st['step'] = int(st['step'])  # legacy non-capturable Adam counters are CPU scalars
-                    st['transport_legacy'] = st['step'] > 0
+    def load_state_dict(self, state_dict: dict[str, object]) -> None:
+        super().load_state_dict(state_dict)
+        for group in self.param_groups:
+            typed = cast(Group, group)
+            typed['lr_scales'] = [_SHARED_MOD_LR_SCALE if p in self._shared else 1.0 for p in typed['params']]
+        for p, st in self.state.items():
+            had_legacy_proj = ('mod_blocks' in st) or ('row_gain' in st)
+            st.pop('mod_blocks', None)
+            st.pop('row_gain', None)
+            st.pop('transport_legacy', None)
+            if 'step' in st and not torch.is_tensor(st['step']):
+                st['step'] = torch.tensor(float(st['step']), dtype=torch.float32, device='cpu')
+            if had_legacy_proj and 'exp_avg' in st:
+                st['exp_avg'].zero_()
 
     def _adamw(self, group: Group) -> None:
-        params, grads, avgs, sqs, steps = [], [], [], [], []
-        if group['name'] == 'xut_adamw' and any('mod_blocks' not in self.state[p] for p in self._wide):
-            self._anchor_missing_blocks()
-        if 'lr_scales' not in group:
-            group['lr_scales'] = [_SHARED_MOD_LR_SCALE if p in self._shared else 1.0 for p in group['params']]
-        for p, lr_scale in zip(group['params'], group['lr_scales'], strict=True):
+        lr_scales = group.get('lr_scales')
+        if lr_scales is None or len(lr_scales) != len(group['params']):
+            lr_scales = [_SHARED_MOD_LR_SCALE if p in self._shared else 1.0 for p in group['params']]
+            group['lr_scales'] = lr_scales
+        buckets: dict[float, tuple[list[torch.Tensor], list[torch.Tensor], list[torch.Tensor], list[torch.Tensor], list[torch.Tensor]]] = {}
+        for p, lr_scale in zip(group['params'], lr_scales, strict=True):
             if p.grad is None or lr_scale <= 0.0:
                 continue
             if p.grad.is_sparse:
                 raise ValueError('Hybrid AdamW requires dense gradients')
             state = self.state[p]
-            if p in self._shared and 'mod_blocks' not in state:
-                continue  # these tensors have no trainable tangent direction
             if 'step' not in state:
-                state['step'] = 0 if p in self._shared else torch.zeros((), dtype=torch.float32, device='cpu')
+                state['step'] = torch.zeros((), dtype=torch.float32, device='cpu')
                 state['exp_avg'] = torch.zeros_like(p)
                 state['exp_avg_sq'] = torch.zeros_like(p)
-            if p in self._shared:
-                t = state['step'] = state['step'] + 1
-                legacy = state.pop('transport_legacy', False)
-                b1, b2 = group['betas']
-                time = p is self._core.time_emb.proj[0].weight
-                widths = tuple(u.shape[-1] for u, *_ in state['mod_blocks'])
-                blocks = (_mod_blocks(x, time, widths) for x in (p, p.grad, state['exp_avg'], state['exp_avg_sq']))
-                for w, grad, m, v, anchor in zip(*blocks, state['mod_blocks'], strict=True):
-                    _mod_block_step(w, grad, m, v, anchor, (b1, b2), group['lr'] * lr_scale / (1 - b1**t),
-                                    math.sqrt(1 - b2**t), group['eps'], legacy)
-                continue
-            params.append(p)
-            grads.append(p.grad)
-            avgs.append(state['exp_avg'])
-            sqs.append(state['exp_avg_sq'])
-            steps.append(state['step'])
-        if params:
+            bucket = buckets.setdefault(lr_scale, ([], [], [], [], []))
+            bucket[0].append(p)
+            bucket[1].append(p.grad)
+            bucket[2].append(state['exp_avg'])
+            bucket[3].append(state['exp_avg_sq'])
+            bucket[4].append(state['step'])
+        for lr_scale, (params, grads, avgs, sqs, steps) in buckets.items():
             _functional.adamw(params, grads, avgs, sqs, [], steps, foreach=True, fused=False, amsgrad=False,
-                              beta1=group['betas'][0], beta2=group['betas'][1], lr=group['lr'],
+                              beta1=group['betas'][0], beta2=group['betas'][1], lr=group['lr'] * lr_scale,
                               weight_decay=group['weight_decay'], eps=group['eps'], maximize=False)
 
     def _cmuon(self, group: Group) -> None:
@@ -285,6 +214,7 @@ class HybridCMuon(Optimizer):
                     self._cmuon(typed)
             else:
                 self._adamw(typed)
+        self.last_max_logit, self.last_clipped_heads = apply_qk_clip(self._dit)
         return loss
 
 

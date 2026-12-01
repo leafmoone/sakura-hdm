@@ -21,7 +21,7 @@ import torch
 from sakura_hdm.config import TrainConfig, load_train_config
 from sakura_hdm.data import arb_buckets, make_cropped_pos, pack_sequences, pad_sequences, read_rows, render_prompt, shifted_crop
 from sakura_hdm.text_encoder import FrozenQwenTextEncoder
-from sakura_hdm.optim import HybridCMuon, _anchor_block, _mod_blocks, _mod_block_step, cmuon_chunks, ns4
+from sakura_hdm.optim import HybridCMuon, apply_qk_clip, clear_qk_logits, cmuon_chunks, ns4
 from sakura_hdm.xut_flat import (FlatXUDiT, expand_modulations, gated_residual, powlu_mul,
                                  transfer_tensor, transfer_widened_weights)
 from scripts import redeploy
@@ -688,15 +688,10 @@ def test_train_step_isolation_and_checkpoint(tmp_path: Path) -> None:
         assert param.grad is not None and torch.isfinite(param.grad).all()
     before = model.dit.model.backbone.enc_blocks[0][0].attn.qkv.weight.detach().clone()
     adaln_before = adaln_w.detach().clone()
-    adaln_row_norms = adaln_before.norm(dim=-1)
     optimizer.step()
     assert not torch.equal(before, model.dit.model.backbone.enc_blocks[0][0].attn.qkv.weight)
     assert not torch.equal(adaln_before, adaln_w)
-    torch.testing.assert_close(adaln_w.norm(dim=-1), adaln_row_norms, rtol=1e-5, atol=1e-6)
-    anchors = optimizer.state[adaln_w]['mod_blocks']
-    assert [a[0].shape[-1] for a in anchors] == [51, 13]  # small model, not just production width
-    for w, (u, c, _, _) in zip(_mod_blocks(adaln_w, False), anchors, strict=True):
-        torch.testing.assert_close((w * u).sum((-2, -1), keepdim=True), c, rtol=1e-5, atol=1e-6)
+    assert optimizer.last_max_logit > 0.0
     assert len(optimizer.param_groups) == 4
     state = TrainerState(step=4, optimizer=optimizer.state_dict(), scaler={}, rng=[], reservoir=['test'],
                          reservoir_seen=1, reservoir_rng=random.Random(42).getstate())
@@ -713,51 +708,53 @@ def test_train_step_isolation_and_checkpoint(tmp_path: Path) -> None:
     assert len(resumed_opt.state) == len(optimizer.state)
     for actual, expected in zip(resumed.parameters(), model.parameters(), strict=True):
         torch.testing.assert_close(actual, expected)
-    resumed_w = resumed.dit.model.shared_adaln_ffw[3].weight
-    optimizer.zero_grad(set_to_none=True)
-    resumed_w.grad = torch.randn_like(adaln_w)
-    adaln_w.grad = resumed_w.grad.clone()
-    optimizer.step()
-    with patch('sakura_hdm.optim._shared_mod_means', side_effect=AssertionError('resume recalibrated')):
-        resumed_opt.step()
-    torch.testing.assert_close(resumed_w, adaln_w, rtol=0, atol=0)
+    # Also verify legacy mod_blocks/row_gain checkpoint states are stripped cleanly on resume.
+    legacy = read_trainer_state(target)['optimizer']
+    legacy_state = legacy['state']
+    assert isinstance(legacy_state, dict)
+    for st in legacy_state.values():
+        st['mod_blocks'] = ('legacy',)
+        st['row_gain'] = torch.ones(1)
+        st['step'] = 4
+    resumed_opt.load_state_dict(legacy)
+    for st in resumed_opt.state.values():
+        assert 'mod_blocks' not in st and 'row_gain' not in st
+        if 'step' in st:
+            assert torch.is_tensor(st['step']) and st['step'].device.type == 'cpu'
 
 
-@pytest.mark.parametrize('width,time', [(1280, True), (1280, False), (5120, False)])
-@torch.no_grad()
-def test_modulation_widened_tangent_and_zero_tail(width: int, time: bool) -> None:
-    cols = torch.arange(width).reshape(1, -1)
-    old_ids, new_ids = _mod_blocks(cols, time)
-    halves = 2 if time else 1
-    expected = cols % (width // halves) < (1024 if width == 1280 else 4096) // halves
-    torch.testing.assert_close(old_ids.flatten(), cols[expected])
-    torch.testing.assert_close(new_ids.flatten(), cols[~expected])
-    w = torch.zeros(3, width)
-    old, tail = _mod_blocks(w, time)
-    old[0, 0, 0], old[0, 0, 1], tail[1, 0, 2] = 0.5, 0.75, 1e-14
-    for blk in (old, tail):
-        mean = torch.zeros_like(blk[:1]); mean[0, 0, 0] = 1.
-        anchor = _anchor_block(blk, mean, w.norm(dim=1)[:, None, None], width)
-        u, c, r, ball = anchor
-        grad = torch.zeros_like(blk); m = torch.zeros_like(blk); v = torch.zeros_like(blk)
-        # Pure DC / sphere-radial gradient, and legacy normal first moment.
-        grad[:, 0, 0] = 2.; m[:, 0, 0] = 3.
-        if blk is old:
-            grad[0, 0, 1] = 4.; m[0, 0, 1] = 5.
-        initial = blk.clone()
-        def step() -> None:
-            _mod_block_step(blk, grad, m, v, anchor, (0.9, 0.999), 0.01, 1., 1e-8, transport_legacy=True)
-        step()
-        torch.testing.assert_close(blk, initial, rtol=0, atol=0)
-        assert m.count_nonzero() == v.count_nonzero() == 0
-        grad.zero_(); grad[:, 0, 3] = 3.
-        step(); step()
-        torch.testing.assert_close((blk * u).sum((-2, -1), keepdim=True), c)
-        ac_norm = (blk - c * u).norm(dim=(-2, -1), keepdim=True)
-        torch.testing.assert_close(ac_norm[~ball], r[~ball])
-        radial_m = (m * (blk - c * u)).sum((-2, -1), keepdim=True)
-        torch.testing.assert_close(radial_m[~ball], torch.zeros_like(radial_m[~ball]), atol=1e-7, rtol=0)
-        assert (ac_norm[ball] > 0).all() and (ac_norm[ball] <= r[ball] + 1e-7).all()
+def test_qk_clip_rescales_only_exceeding_heads() -> None:
+    torch.manual_seed(7)
+    config = _small_config(load_train_config(CONFIG))
+    dit = FlatXUDiT(config.model.xut)
+    sa = dit.model.post_tread_trns.blocks[0].attn
+    xa = dit.model.backbone.dec_blocks[0][0].xattn
+    assert xa is not None
+    # Inflate head 0 of SA and head 1 of XA, leave other heads untouched.
+    sa_before = sa.qkv.weight.detach().clone().view(3, 2, 8, -1)
+    xa_q_before = xa.q.weight.detach().clone().view(2, 8, -1)
+    xa_kv_before = xa.kv.weight.detach().clone().view(2, 2, 8, -1)
+    clear_qk_logits(dit)
+    sa.max_logits.append(torch.tensor([800.0, 50.0]))
+    xa.max_logits.append(torch.tensor([90.0, 400.0]))
+    worst, clipped = apply_qk_clip(dit, tau=200.0)
+    assert worst == 800.0 and clipped == 2
+    assert not sa.max_logits and not xa.max_logits
+    sa_after = sa.qkv.weight.detach().view(3, 2, 8, -1)
+    # Head 0 Q & K scaled by sqrt(200/800) = 0.5; V and head 1 unchanged.
+    torch.testing.assert_close(sa_after[0, 0], sa_before[0, 0] * 0.5)
+    torch.testing.assert_close(sa_after[1, 0], sa_before[1, 0] * 0.5)
+    torch.testing.assert_close(sa_after[2], sa_before[2])
+    torch.testing.assert_close(sa_after[:2, 1], sa_before[:2, 1])
+    # CrossAttention head 1 Q & K scaled by sqrt(200/400); V and head 0 unchanged.
+    xa_q_after = xa.q.weight.detach().view(2, 8, -1)
+    xa_kv_after = xa.kv.weight.detach().view(2, 2, 8, -1)
+    s = (200.0 / 400.0) ** 0.5
+    torch.testing.assert_close(xa_q_after[0], xa_q_before[0])
+    torch.testing.assert_close(xa_q_after[1], xa_q_before[1] * s)
+    torch.testing.assert_close(xa_kv_after[0, 0], xa_kv_before[0, 0])
+    torch.testing.assert_close(xa_kv_after[0, 1], xa_kv_before[0, 1] * s)
+    torch.testing.assert_close(xa_kv_after[1], xa_kv_before[1])
 
 
 def test_ns4_heavy_tailed_rank1_stability() -> None:

@@ -27,7 +27,7 @@ from safetensors.torch import load_file, save_file
 from sakura_hdm.config import TrainConfig, load_train_config
 from sakura_hdm.connector import SimpleTokenConnector
 from sakura_hdm.data import CudaPrefetcher, PreparedMicroBatch, make_loader
-from sakura_hdm.optim import HybridCMuon, set_cosine_lr
+from sakura_hdm.optim import HybridCMuon, clear_qk_logits, set_cosine_lr
 from sakura_hdm.sample import reservoir_add, save_preview
 from sakura_hdm.text_encoder import FrozenQwenTextEncoder
 from sakura_hdm.vae import FrozenMageVAE
@@ -124,6 +124,7 @@ def marker() -> torch.cuda.Event:
 def optimizer_update(run: Run, source: Iterator[PreparedMicroBatch], config: TrainConfig, step: int,
                      timed: bool, prompts: list[str]) -> Update:
     run.optimizer.zero_grad(set_to_none=True)
+    clear_qk_logits(run.model.dit)
     set_cosine_lr(run.optimizer, config.optim, step)
     accum = config.optim.grad_accum_steps
     amp_dtype = torch.bfloat16 if config.runtime.precision == 'bf16' else torch.float16
@@ -293,7 +294,23 @@ def main() -> None:
             output.mkdir(parents=True, exist_ok=True)
         if rank == 0 and mode != 'disabled':
             import swanlab
-            swanlab.init(project=config.runtime.swanlab_project, mode=mode, logdir=output / 'swanlab')
+            settings = swanlab.Settings(
+                interactive=False,
+                terminal=swanlab.Settings.Terminal(proxy_type='none'),
+                probe=swanlab.Settings.Probe(
+                    hardware=False, runtime=False, requirements=False,
+                    conda=False, git=False, monitor=False, swanlab=False,
+                ),
+            )
+            swan_run = swanlab.init(
+                project=config.runtime.swanlab_project,
+                name=output.name,
+                mode=mode,
+                logdir=str(output / 'swanlab'),
+                on_online_error='offline',
+                settings=settings,
+            )
+            print(f'SWANLAB mode={swan_run.mode} id={swan_run.id}' + (f' url={swan_run.url}' if swan_run.mode == 'online' else ''), flush=True)
             swan = swanlab
         try:
             if rank == 0:
@@ -328,7 +345,8 @@ def main() -> None:
                     if rank == 0:
                         loss, grad = (stats / world).tolist()
                         wall = seconds.item()
-                        metrics = {'loss': loss, 'grad_norm': grad, 'sec_per_step': wall, 'images_per_second': config.optim.global_batch_size / wall}
+                        metrics = {'loss': loss, 'grad_norm': grad, 'sec_per_step': wall, 'images_per_second': config.optim.global_batch_size / wall,
+                                   'max_attn_logit': run.optimizer.last_max_logit, 'qk_clipped_heads': run.optimizer.last_clipped_heads}
                         lrs = {group['name']: group['lr'] for group in run.optimizer.param_groups}
                         metrics.update(lr_xut_cmuon=lrs['xut_cmuon'], lr_xut_adamw=lrs['xut_adamw'],
                                        lr_latent_io=lrs['latent_io_adamw'], lr_connector=lrs['connector_adamw'])
