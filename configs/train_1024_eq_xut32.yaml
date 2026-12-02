@@ -31,7 +31,7 @@ model:
     base_enc_blocks: 1
     base_dec_blocks: 3
     powlu_m: 3.0
-    tread_dropout: 0.5
+    tread_dropout: 0.0
     prev_tread_depth: 1
     post_tread_depth: 3
     compile: true
@@ -77,9 +77,9 @@ data:
     special_alpha_tags: []
 flow: {logit_mean: 0.0, logit_std: 1.0}
 optim:
-  global_batch_size: 256
+  global_batch_size: 192
   micro_batch_size: 4
-  grad_accum_steps: 32
+  grad_accum_steps: 24
   max_steps: 95000
   freeze_base_steps: 500
   warmup_steps: 500
