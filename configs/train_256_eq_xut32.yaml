@@ -80,7 +80,7 @@ optim:
   global_batch_size: 1080
   micro_batch_size: 36
   grad_accum_steps: 15
-  max_steps: 60000
+  max_steps: 95000
   freeze_base_steps: 500
   warmup_steps: 500
   min_lr_ratio: 0.01
