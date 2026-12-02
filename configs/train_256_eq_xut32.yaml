@@ -77,9 +77,9 @@ data:
     special_alpha_tags: []
 flow: {logit_mean: 0.0, logit_std: 1.0}
 optim:
-  global_batch_size: 1056
-  micro_batch_size: 48
-  grad_accum_steps: 11
+  global_batch_size: 1080
+  micro_batch_size: 36
+  grad_accum_steps: 15
   max_steps: 60000
   freeze_base_steps: 500
   warmup_steps: 500

@@ -477,30 +477,73 @@ class Publisher:
         target = retained(list(checkpoints.keys() | self.state['checkpoints'].keys()), opt.keep, opt.milestone)
         todo = [step for step in newest(list(checkpoints.keys() & target))
                 if checkpoints[step] != self.state['checkpoints'].get(step)]
-        images = [step for step in newest(list(samples)) if samples[step] != self.state['samples'].get(step)]
-        # Publish the newest checkpoint and the previews before backfilling older checkpoints.
-        jobs: list[tuple[Kind, str, dict[str, int]]] = [
-            *[('checkpoints', step, checkpoints[step]) for step in todo[:1]],
-            *[('samples', step, samples[step]) for step in images],
-            *[('checkpoints', step, checkpoints[step]) for step in todo[1:]],
-        ]
-        first_pass = len(todo[:1]) + len(images)
-        for index, (kind, step, sizes) in enumerate(jobs):
+        for step in todo:
             if stop.is_set():
                 return
-            if prioritize_live and index >= first_pass and any(
+            # Preview generation follows checkpoint saving; allow it to finish
+            # before fixing the checkpoint's single-commit bundle.
+            try:
+                if any(time() - (opt.output / 'checkpoints' / step / name).stat().st_mtime < 120
+                       for name in FILES['checkpoints']):
+                    continue
+            except FileNotFoundError:
+                continue
+            if prioritize_live and step != todo[0] and any(
                 step_number(name) > step_number(todo[0]) for name in scan(opt.output, 'checkpoints')
             ):
                 break
+            # One folder upload means one repository commit for this checkpoint,
+            # including previews already available at or before its step.
+            pending = [name for name in newest(list(samples))
+                       if step_number(name) <= step_number(step)
+                       and samples[name] != self.state['samples'].get(name)][:250]
             try:
-                self._upload(kind, step, sizes)
+                with TemporaryDirectory(prefix='.bundle-', dir=opt.state_dir) as pin:
+                    folder = Path(pin)
+                    inventory = [('checkpoints', step, checkpoints[step]),
+                                 *[('samples', name, samples[name]) for name in pending]]
+                    for kind, name, sizes in inventory:
+                        for filename, size in sizes.items():
+                            source = opt.output / kind / name / filename
+                            dest = folder / kind / name / filename
+                            dest.parent.mkdir(parents=True, exist_ok=True)
+                            try:
+                                os.link(source, dest, follow_symlinks=False)
+                            except FileNotFoundError as error:
+                                raise LocalArtifactGone('Training pruned the artifact before upload') from error
+                            if file_size(dest) != size:
+                                raise LocalArtifactGone('Artifact changed before upload')
+                    config = opt.config.read_bytes()
+                    check_payload(config, self.secrets)
+                    (folder / 'config.yaml').write_bytes(config)
+                    next_checkpoints = dict(self.state['checkpoints'])
+                    next_checkpoints[step] = checkpoints[step]
+                    next_samples = dict(self.state['samples'])
+                    next_samples.update({name: samples[name] for name in pending})
+                    latest = newest(list(next_checkpoints))[0]
+                    pointer = {'repo_prefix': opt.prefix, 'latest_step': step_number(latest),
+                               'latest_checkpoint': f'{opt.prefix}/checkpoints/{latest}',
+                               'verified_checkpoints': newest(list(next_checkpoints)),
+                               'verified_samples': newest(list(next_samples)),
+                               'updated_at': datetime.now(timezone.utc).isoformat()}
+                    (folder / 'latest.json').write_bytes(json_bytes(pointer))
+                    require_private(self.api, opt.repo_id)
+                    self.api.upload_folder(opt.repo_id, 'model', folder, path_in_repo=opt.prefix,
+                                           commit_message=f'Publish {opt.prefix} checkpoint {step}',
+                                           max_workers=opt.workers, use_cache=True, disable_tqdm=True,
+                                           tracker_path=self.tracker / f'bundle-{step}')
+                    remote = self._list()
+                    if any(remote.get(f'{opt.prefix}/{kind}/{name}/{filename}') != size
+                           for kind, name, sizes in inventory for filename, size in sizes.items()):
+                        self.remote = None
+                        raise PublishError(f'Remote size verification failed for checkpoint {step}')
+                    self.remote = remote
+                    self.state['checkpoints'] = next_checkpoints
+                    self.state['samples'] = next_samples
+                    save_state(self.path, self.state)
+                    print(f'Published checkpoint bundle {step} ({len(pending)} samples)', flush=True)
             except LocalArtifactGone:
                 continue
-            if index + 1 == first_pass and index + 1 < len(jobs):
-                self._prune()
-                self._telemetry(time())
-        self._prune()
-        self._telemetry(time())
 
 
 def main() -> int:
@@ -563,8 +606,9 @@ def main() -> int:
             except Exception as error:
                 publisher.remote = None
                 status = getattr(error, 'status_code', None)
-                if status == 429:
-                    backoff = max(300, min(1800, backoff * 2))
+                # The SDK aggregates upload and commit failures as StorageError,
+                # so an underlying HTTP 429 may not survive as status_code.
+                backoff = max(300, min(1800, backoff * 2))
                 status_label = f', HTTP {status}' if type(status) is int and 400 <= status <= 599 else ''
                 print(f'Publish cycle failed ({type(error).__name__}{status_label}); retry interval {backoff}s', flush=True)
                 if args.mode == 'once':
