@@ -117,11 +117,11 @@ def render_prompt(plan: CaptionPlan, tokenizer: Tokenizer, limit: int) -> tuple[
             return '', (padding_id(tokenizer),)
 
 
-def make_cropped_pos(top: int, left: int, full_height: int, full_width: int,
+def make_cropped_pos(top: float, left: float, full_height: float, full_width: float,
                      out_height: int, out_width: int) -> torch.Tensor:
     scale = max(full_height, full_width)
-    y = ((torch.arange(top, top + out_height, dtype=torch.float32) + 0.5) * 2 - full_height) / scale
-    x = ((torch.arange(left, left + out_width, dtype=torch.float32) + 0.5) * 2 - full_width) / scale
+    y = ((torch.arange(out_height, dtype=torch.float32) + top + 0.5) * 2 - full_height) / scale
+    x = ((torch.arange(out_width, dtype=torch.float32) + left + 0.5) * 2 - full_width) / scale
     return torch.stack(torch.meshgrid(y, x, indexing='ij'), dim=-1).reshape(-1, 2)
 
 
@@ -177,7 +177,8 @@ def bucketed_crop(image: Image.Image, assignment: BucketAssignment, alignment: i
     crop = image.resize((bw, bh), Image.Resampling.BICUBIC, box=box)
     pixels = torch.from_numpy(np.array(crop, dtype=np.uint8)).permute(2, 0, 1)
     th, tw = bh // alignment, bw // alignment
-    return pixels, make_cropped_pos(0, 0, th, tw, th, tw), assignment.source_width / assignment.source_height
+    pos = make_cropped_pos(top / alignment, left / alignment, rh / alignment, rw / alignment, th, tw)
+    return pixels, pos, assignment.source_width / assignment.source_height
 
 
 def collate_rows(rows: list[PreparedRow]) -> PreparedMicroBatch:

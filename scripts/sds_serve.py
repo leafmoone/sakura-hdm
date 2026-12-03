@@ -26,8 +26,8 @@ from sakuradatasetservice.cache import CacheQuota
 from sakuradatasetservice.config import DataTransportConfig
 from sakuradatasetservice.manifest import (DatasetManifest, DatasetSourceIdentity, ShardRecord,
                                              parse_dataset_manifest_bytes, write_dataset_manifest)
-from sakuradatasetservice.modelscope import (DatasetTransientError, DatasetTransportError, DownloadProgress,
-                                               FetchedShard, ModelScopeDatasetTransport, fetch_dataset_shard)
+from sakuradatasetservice.modelscope import (DatasetAuthenticationError, DatasetTransientError, DatasetTransportError,
+                                               DownloadProgress, FetchedShard, ModelScopeDatasetTransport, fetch_dataset_shard)
 from sakuradatasetservice.service import DataServiceError
 from sakuradatasetservice.service_protocol import (MAX_SERVICE_FRAME_BYTES, SERVICE_PROTOCOL_VERSION,
     DataServiceProtocolError, DataServiceSessionIdentity, ShardLeaseDescriptor, canonical_json_bytes, parse_frame)
@@ -381,7 +381,8 @@ class FastSupplyService:
         self.retired: OrderedDict[str, tuple[str, int, int]] = OrderedDict()
         self.completed: set[str] = set()
         self.cycle = self.remaining = self.next_count = self.revision = self.new_acks = 0
-        self.cache_hits = self.downloads = 0
+        self.cache_hits = self.downloads = self._auth_streak = 0
+        self._path_auth_retries: dict[str, int] = {}
         self.delayed: deque[tuple[float, int, str]] = deque()
         self.failure: Exception | None = None
         self.journal: TextIO | None = None
@@ -415,11 +416,25 @@ class FastSupplyService:
                 self.cache.unpin(path)
                 if not self.stop.is_set():
                     self.delayed.append((monotonic() + 1.0, cycle, path))
+            except DatasetAuthenticationError as error:
+                self.cache.unpin(path)
+                if not self.stop.is_set():
+                    self._auth_streak += 1
+                    path_tries = self._path_auth_retries.get(path, 0) + 1
+                    self._path_auth_retries[path] = path_tries
+                    if self._auth_streak <= 8 and path_tries <= 4:
+                        wait = min(30.0, 2.0 * max(self._auth_streak, path_tries))
+                        print(f'SDS transient auth/403 on {path} (streak={self._auth_streak}/8, path={path_tries}/4); retry in {wait:.0f}s: {error}', flush=True)
+                        self.delayed.append((monotonic() + wait, cycle, path))
+                    else:
+                        self.failure = DataServiceError(f'Cannot prepare {path}: {error}')
             except Exception as error:
                 self.cache.unpin(path)
                 if not self.stop.is_set():
                     self.failure = DataServiceError(f'Cannot prepare {path}: {error}')
             else:
+                self._auth_streak = 0
+                self._path_auth_retries.pop(path, None)
                 self._put_ready(cycle, path, local, hit)
             self.cond.notify_all()
 

@@ -19,7 +19,7 @@ from safetensors.torch import load_file, save_file
 import torch
 
 from sakura_hdm.config import TrainConfig, load_train_config
-from sakura_hdm.data import arb_buckets, image_aspect, make_cropped_pos, pack_sequences, pad_sequences, read_rows, render_prompt, shifted_crop
+from sakura_hdm.data import arb_buckets, bucketed_crop, image_aspect, make_cropped_pos, pack_sequences, pad_sequences, read_rows, render_prompt, shifted_crop
 from sakura_hdm.text_encoder import FrozenQwenTextEncoder
 from sakura_hdm.optim import HybridCMuon, apply_qk_clip, clear_qk_logits, cmuon_chunks, ns4, set_cosine_lr
 from sakura_hdm.vae import EqSdxlVae
@@ -659,6 +659,25 @@ def test_arb_routes_portrait_landscape_and_square(tmp_path: Path) -> None:
             assert h % 16 == w % 16 == 0 and 900_000 < h * w < 1_200_000
             assert row.pos.shape == (h * w // 256, 2) and torch.isfinite(row.pos).all()
             assert row.aspect == src_w / src_h
+    # Verify bucketed_crop preserves real resized-canvas crop coordinates (not centered 0,0) for camera control.
+    @dataclass(frozen=True)
+    class _B:
+        width: int
+        height: int
+    @dataclass(frozen=True)
+    class _A:
+        bucket: _B
+        resized_width: int
+        resized_height: int
+        source_width: int
+        source_height: int
+    img = Image.new('RGB', (1400, 1024), (10, 20, 30))
+    assign = _A(_B(1024, 1024), 1400, 1024, 1400, 1024)
+    _, pos_a, _ = bucketed_crop(img, assign, 16, 1)  # type: ignore[arg-type]
+    _, pos_b, _ = bucketed_crop(img, assign, 16, 2)  # type: ignore[arg-type]
+    centered = make_cropped_pos(0, 0, 64, 64, 64, 64)
+    assert pos_a.shape == (64 * 64, 2) and not torch.allclose(pos_a, centered)
+    assert not torch.allclose(pos_a, pos_b)
 
 
 def test_five_checkpoint_retention(tmp_path: Path) -> None:

@@ -92,11 +92,11 @@ optim:
   peak_lrs:
     xut_cmuon: 5.0e-5
     xut_adamw: 3.0e-5
-    inserted_cmuon: 2.0e-4
-    inserted_adamw: 1.0e-4
+    inserted_cmuon: 1.0e-4
+    inserted_adamw: 6.0e-5
     latent_io_adamw: 5.0e-5
-    ctx_proj_adamw: 3.0e-4
-    connector_adamw: 1.0e-3
+    ctx_proj_adamw: 1.0e-4
+    connector_adamw: 2.0e-4
 runtime:
   seed: 42
   precision: bf16
