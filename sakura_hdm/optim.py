@@ -250,7 +250,17 @@ class HybridCMuon(Optimizer):
 
 
 def set_cosine_lr(optimizer: HybridCMuon, config: OptimConfig, step: int) -> None:
-    if step <= config.warmup_steps and config.warmup_steps:
+    if config.lr_schedule == 'wsd':
+        level = config.stable_lr_ratio
+        decay_start = config.max_steps if config.decay_start_step is None else config.decay_start_step
+        if step <= config.warmup_steps and config.warmup_steps:
+            ratio = level * (step / config.warmup_steps)
+        elif step <= decay_start:
+            ratio = level
+        else:
+            progress = min(1.0, (step - decay_start) / max(1, config.max_steps - decay_start))
+            ratio = config.min_lr_ratio + (level - config.min_lr_ratio) * (1 + math.cos(math.pi * progress)) / 2
+    elif step <= config.warmup_steps and config.warmup_steps:
         ratio = step / config.warmup_steps
     else:
         progress = min(1.0, (step - config.warmup_steps) / max(1, config.max_steps - config.warmup_steps))

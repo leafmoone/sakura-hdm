@@ -175,6 +175,16 @@ class OptimConfig:
     cmuon_momentum: float
     peak_lrs: PeakLrs
     freeze_base_steps: int = 0
+    lr_schedule: str = 'cosine'
+    stable_lr_ratio: float = 1.0
+    decay_start_step: int | None = None
+
+
+@dataclass(frozen=True)
+class SampleCameraConfig:
+    x_shift: float = 0.0
+    y_shift: float = 0.0
+    zoom: float = 1.0
 
 
 @dataclass(frozen=True)
@@ -191,6 +201,11 @@ class RuntimeConfig:
     sample_cfg: float
     swanlab_mode: str
     swanlab_project: str
+    sample_negative_prompt: str = ''
+    sample_tread_gamma: float = 0.0
+    sample_prompts: tuple[str, ...] = ()
+    sample_cameras: tuple[SampleCameraConfig, ...] = ()
+    sample_seed_groups: tuple[int, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -265,7 +280,7 @@ def load_train_config(config_path: Path) -> TrainConfig:
                and (x.base_enc_blocks, x.base_dec_blocks) == (1, 3), 'Unexpected depth-expanded XUT architecture')
         _check(x.official_residual and x.official_skip and x.official_unpatch and not x.clamp_adaln_gate,
                'Depth expansion requires the official residual, skip and unpatch behavior without AdaLN clamps')
-    _check(d.aspect_mode in ('linear', 'log_target'), 'Invalid aspect_mode')
+    _check(d.aspect_mode in ('linear', 'log_target', 'log_source'), 'Invalid aspect_mode')
     _check(x.powlu_m > 0 and 0 <= x.tread_dropout < 1, 'Invalid XUT activation or TREAD rate')
     alignment = m.vae.downsample_factor * x.patch_size
     _check(d.crop_alignment == alignment and all(edge > 0 and edge % alignment == 0 for edge in d.resolution),
@@ -285,7 +300,13 @@ def load_train_config(config_path: Path) -> TrainConfig:
     _check(config.flow.logit_std > 0, 'Flow logit standard deviation must be positive')
     _check(min(o.global_batch_size, o.micro_batch_size, o.grad_accum_steps, o.max_steps, o.eps, o.grad_clip) > 0, 'Batch sizes, max_steps, eps, and gradient clip must be positive')
     _check(0 <= o.warmup_steps <= o.max_steps and 0 <= o.min_lr_ratio <= 1 and o.weight_decay >= 0 and all(0 <= v < 1 for v in (*o.betas, o.cmuon_momentum)), 'Invalid optimizer/schedule hyperparameters')
+    _check(o.lr_schedule in ('cosine', 'wsd'), "optim.lr_schedule must be 'cosine' or 'wsd'")
+    _check(o.min_lr_ratio <= o.stable_lr_ratio <= 1.0, 'optim.stable_lr_ratio must be in [min_lr_ratio, 1.0]')
+    _check(o.decay_start_step is None or o.warmup_steps <= o.decay_start_step <= o.max_steps, 'optim.decay_start_step must be within [warmup_steps, max_steps]')
     _check(0 <= o.freeze_base_steps < o.max_steps, 'freeze_base_steps must be within the training horizon')
     _check(all(v is None or v > 0 for v in (getattr(o.peak_lrs, f.name) for f in fields(o.peak_lrs))), 'Peak LRs must be positive')
-    _check(r.seed >= 0 and r.swanlab_mode in ('offline', 'online', 'disabled') and r.sample_count == 6 and r.sample_cfg >= 0 and min(r.log_every_steps, r.save_every_steps, r.keep_last_checkpoints, r.sample_every_steps, r.sample_steps) > 0, 'Invalid logging/checkpoint/preview policy')
+    _check(r.seed >= 0 and r.swanlab_mode in ('offline', 'online', 'disabled') and r.sample_count in (6, 8) and r.sample_cfg >= 0 and 0 <= r.sample_tread_gamma < 1 and min(r.log_every_steps, r.save_every_steps, r.keep_last_checkpoints, r.sample_every_steps, r.sample_steps) > 0, 'Invalid logging/checkpoint/preview policy')
+    _check(not r.sample_prompts or (len(r.sample_prompts) == r.sample_count and all(p.strip() for p in r.sample_prompts)), 'sample_prompts must match sample_count with nonempty entries')
+    _check(not r.sample_cameras or (len(r.sample_cameras) == r.sample_count and all(c.zoom > 0 for c in r.sample_cameras)), 'sample_cameras must match sample_count with positive zoom')
+    _check(not r.sample_seed_groups or (len(r.sample_seed_groups) == r.sample_count and all(g >= 0 for g in r.sample_seed_groups)), 'sample_seed_groups must match sample_count with nonnegative group ids')
     return config

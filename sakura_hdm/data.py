@@ -128,6 +128,8 @@ def make_cropped_pos(top: float, left: float, full_height: float, full_width: fl
 def image_aspect(mode: str, target_h: int, target_w: int, legacy_ratio: float) -> float:
     if mode == 'log_target':
         return math.log(target_w / target_h)
+    if mode == 'log_source':
+        return math.log(legacy_ratio)
     return legacy_ratio
 
 
@@ -145,7 +147,7 @@ def shifted_crop(image: Image.Image, source_size: tuple[int, int], target_size: 
     box = (left * dw / rw, top * dh / rh, (left + target_w) * dw / rw, (top + target_h) * dh / rh)
     cropped = image.resize((target_w, target_h), Image.Resampling.BICUBIC, box=box)
     pixels = torch.from_numpy(np.array(cropped, dtype=np.uint8)).permute(2, 0, 1)
-    pos = make_cropped_pos(top // alignment, left // alignment, rh // alignment, rw // alignment,
+    pos = make_cropped_pos(top / alignment, left / alignment, rh / alignment, rw / alignment,
                            target_h // alignment, target_w // alignment)
     return pixels, pos, w / h
 

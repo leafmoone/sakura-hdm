@@ -81,6 +81,9 @@ def test_eq_geometry_and_vae(tmp_path: Path) -> None:
     assert image_aspect('log_target', 16, 16, 3.0) == 0.0
     assert image_aspect('log_target', 16, 32, 3.0) == pytest.approx(0.69314718056)
     assert image_aspect('log_target', 32, 16, 3.0) == pytest.approx(-0.69314718056)
+    assert image_aspect('log_source', 16, 16, 2.0) == pytest.approx(0.69314718056)
+    assert image_aspect('log_source', 16, 16, 0.5) == pytest.approx(-0.69314718056)
+    assert cfg.data.aspect_mode == 'log_source' and starter.data.aspect_mode == 'log_source'
     with torch.no_grad():
         out_patch = OutPatch(cfg.model.xut)
         out_patch.proj.weight.zero_()
@@ -1036,6 +1039,8 @@ def test_ns4_heavy_tailed_rank1_stability() -> None:
 def test_cycle_paths_round_robin_and_cooldown() -> None:
     pytest.importorskip('fcntl')
     pytest.importorskip('sakuradatasetservice')
+    from collections import Counter
+
     from sakuradatasetservice.manifest import ShardRecord  # pyright: ignore[reportMissingImports]
     from scripts.sds_serve import COOLDOWN_STRIDE, FULL_PASSES, cycle_paths, mix_groups
 
@@ -1047,6 +1052,8 @@ def test_cycle_paths_round_robin_and_cooldown() -> None:
             shards.append(ShardRecord(path=f'artist_seven_sources/artist/pair-{i}/{j}.tar', bytes=1))
     for j in (1, 2, 3):
         shards.append(ShardRecord(path=f'character_seven_sources/character/trio/{j}.tar', bytes=1))
+    for j in range(1, 26):
+        shards.append(ShardRecord(path=f'character_seven_sources/character/popular/{j}.tar', bytes=1))
     groups = mix_groups({s.path: s for s in shards}, None)
 
     legacy_rng0 = random.Random('sds-mix-v1:42:0')
@@ -1055,23 +1062,99 @@ def test_cycle_paths_round_robin_and_cooldown() -> None:
     assert cycle_paths(groups, 42, 0) == legacy_c0
 
     cycles = [cycle_paths(groups, 42, c) for c in range(15)]
-    # Pair folders (n=2): 3 full passes = cycles 0..5, zero back-to-back repeat across all active turns.
+    # Pair folders (n=2): cycles 0..1 draw 1/cycle (round-robin pass 1), cycle 2 draws 1/cycle -> pass 2 covers both without repeat.
     for i in range(4):
         prefix = f'artist_seven_sources/artist/pair-{i}/'
-        seq = [next(p for p in c if p.startswith(prefix)) for c in cycles if any(p.startswith(prefix) for p in c)]
-        assert len(set(seq[:2])) == 2 and len(set(seq[2:4])) == 2 and len(set(seq[4:6])) == 2
+        seq = [p for c in cycles for p in c if p.startswith(prefix)]
+        assert len(set(seq[:2])) == 2 and len(set(seq[2:4])) == 2
         assert all(a != b for a, b in zip(seq, seq[1:]))
-    # Trio folder (n=3): 3 full passes = cycles 0..8, each chunk of 3 covers all 3 TARs without back-to-back repeat.
-    trio_seq = [next(p for p in c if '/trio/' in p) for c in cycles if any('/trio/' in p for p in c)]
-    for start in (0, 3, 6):
-        assert len(set(trio_seq[start:start + 3])) == 3
-    assert all(a != b for a, b in zip(trio_seq, trio_seq[1:]))
-    # Singleton folders (n=1): active in cycles 0, 1, 2 (FULL_PASSES=3), then reviewed once per COOLDOWN_STRIDE=4 cycles.
+    # Trio folder (n=3): cycles 0..1 draw 1/cycle, cycle 2+ draws round(3**0.5)=2 unique TARs per cycle.
+    trio_by_cycle = [[p for p in c if '/trio/' in p] for c in cycles]
+    assert len(trio_by_cycle[0]) == 1 and len(trio_by_cycle[1]) == 1 and len(trio_by_cycle[2]) == 2
+    assert all(len(items) == len(set(items)) for items in trio_by_cycle)
+    trio_counts = Counter(p for items in trio_by_cycle for p in items)
+    assert len(trio_counts) == 3 and max(trio_counts.values()) - min(trio_counts.values()) <= 1
+    # Popular folder (n=25): cycles 0..1 draw 1/cycle, cycles 2..11 draw round(25**0.5)=5 unique TARs/cycle (warmup=12 for 2 full passes), then cooldown.
+    assert sum(1 for p in cycles[0] if '/popular/' in p) == 1
+    assert sum(1 for p in cycles[1] if '/popular/' in p) == 1
+    for c in range(2, 12):
+        pop_c = [p for p in cycles[c] if '/popular/' in p]
+        assert len(pop_c) == 5 and len(set(pop_c)) == 5
+    pop_all = [p for c in cycles[:12] for p in c if '/popular/' in p]
+    assert len(set(pop_all)) == 25 and len(pop_all) == 52
+    # Verify unique within every cycle across all folders (including crossing epoch boundaries when k >= 3).
+    assert all(len(c) == len(set(c)) for c in cycles)
+    # Singleton folders (n=1): active in cycles 0..FULL_PASSES-1, then reviewed once per COOLDOWN_STRIDE=4 cycles.
     for i in range(8):
         target = f'artist_50_100_seven_sources/artist/solo-{i}/1.tar'
         active = [c for c, items in enumerate(cycles) if target in items]
-        assert active[:FULL_PASSES] == [0, 1, 2]
+        assert active[:FULL_PASSES] == list(range(FULL_PASSES))
         assert len(active[FULL_PASSES:FULL_PASSES + 3]) == 3
         assert all(b - a == COOLDOWN_STRIDE for a, b in zip(active[FULL_PASSES + 1:], active[FULL_PASSES + 2:]))
+
+
+def test_wsd_lr_schedule_and_configs() -> None:
+    cfg512 = load_train_config(ROOT / 'configs' / 'train_512_eq_xut32.yaml')
+    cfg1024 = load_train_config(ROOT / 'configs' / 'train_1024_eq_xut32.yaml')
+    cfg256 = load_train_config(ROOT / 'configs' / 'train_256_eq_xut32.yaml')
+    assert cfg256.optim.lr_schedule == 'cosine' and cfg256.optim.stable_lr_ratio == 1.0
+    assert cfg512.optim.lr_schedule == 'wsd' and cfg512.optim.stable_lr_ratio == pytest.approx(0.80) and cfg512.optim.decay_start_step == 80000
+    assert cfg1024.optim.lr_schedule == 'wsd' and cfg1024.optim.stable_lr_ratio == pytest.approx(0.45) and cfg1024.optim.decay_start_step == 80000
+    model = Trainable(_small_eq_config())
+    opt = HybridCMuon(model.dit, model.connector, cfg512.optim)
+    lr = lambda name: next(g['lr'] for g in opt.param_groups if g['name'] == name)
+    # 512 WSD plateau holds exact 0.80x across 28k..80k, then cosine-decays smoothly to min_lr_ratio at 95k.
+    set_cosine_lr(opt, cfg512.optim, 28000)
+    assert lr('xut_cmuon') == pytest.approx(5e-5 * 0.80)
+    assert lr('inserted_cmuon') == pytest.approx(1e-4 * 0.80)
+    assert lr('connector_adamw') == pytest.approx(2e-4 * 0.80)
+    set_cosine_lr(opt, cfg512.optim, 65000)
+    assert lr('xut_cmuon') == pytest.approx(5e-5 * 0.80)
+    set_cosine_lr(opt, cfg512.optim, 80000)
+    assert lr('xut_cmuon') == pytest.approx(5e-5 * 0.80)
+    set_cosine_lr(opt, cfg512.optim, 95000)
+    assert lr('xut_cmuon') == pytest.approx(5e-5 * 0.01)
+    # 1024 WSD plateau holds 0.45x across 65k..80k, midpoints cleanly at 87.5k, and reaches min_lr_ratio at 95k.
+    set_cosine_lr(opt, cfg1024.optim, 65000)
+    assert lr('xut_cmuon') == pytest.approx(5e-5 * 0.45)
+    set_cosine_lr(opt, cfg1024.optim, 80000)
+    assert lr('xut_cmuon') == pytest.approx(5e-5 * 0.45)
+    set_cosine_lr(opt, cfg1024.optim, 87500)
+    assert lr('xut_cmuon') == pytest.approx(5e-5 * (0.45 + 0.01) / 2)
+    set_cosine_lr(opt, cfg1024.optim, 95000)
+    assert lr('xut_cmuon') == pytest.approx(5e-5 * 0.01)
+    # Warmup and freeze_base_steps still apply under WSD.
+    set_cosine_lr(opt, cfg512.optim, 250)
+    assert lr('xut_cmuon') == 0.0 and lr('connector_adamw') == pytest.approx(2e-4 * 0.80 * 0.5)
+    set_cosine_lr(opt, cfg512.optim, 750)
+    assert lr('xut_cmuon') == pytest.approx(5e-5 * 0.80 * 0.5) and lr('connector_adamw') == pytest.approx(2e-4 * 0.80)
+
+
+def test_preview_sampling_config_and_eval_tread_override() -> None:
+    cfg512 = load_train_config(ROOT / 'configs/train_512_eq_xut32.yaml')
+    cfg1024 = load_train_config(ROOT / 'configs/train_1024_eq_xut32.yaml')
+    assert cfg512.runtime.sample_count == 8 and cfg512.runtime.sample_steps == 32 and cfg512.runtime.sample_cfg == pytest.approx(4.5)
+    assert cfg512.runtime.sample_tread_gamma == pytest.approx(0.25)
+    assert 'low quality' in cfg512.runtime.sample_negative_prompt
+    assert len(cfg512.runtime.sample_prompts) == 8 and len(cfg512.runtime.sample_cameras) == 8
+    assert cfg512.runtime.sample_seed_groups == (0, 1, 2, 3, 4, 5, 0, 0)
+    assert cfg512.runtime.sample_cameras[6].x_shift == pytest.approx(0.25) and cfg512.runtime.sample_cameras[6].zoom == pytest.approx(1.33)
+    assert cfg1024.runtime.sample_count == 8 and cfg1024.runtime.sample_steps == 32 and cfg1024.runtime.sample_cfg == pytest.approx(4.5)
+    assert cfg1024.runtime.sample_tread_gamma == 0.0
+    assert 'low quality' in cfg1024.runtime.sample_negative_prompt
+    assert len(cfg1024.runtime.sample_prompts) == 8 and len(cfg1024.runtime.sample_cameras) == 8
+    # Eval-time tread_rate override enables Auto-Guidance without enabling training mode.
+    dit = FlatXUDiT(_small_eq_config().model.xut).eval()
+    lat = torch.randn(2, 4, 4, 4)
+    t = torch.full((2,), 0.5)
+    txt = torch.randn(6, dit.model.ctx_proj.in_features)
+    pos = make_cropped_pos(0, 0, 2, 2, 2, 2)[None].repeat(2, 1, 1)
+    aspect = torch.zeros(2)
+    out0 = dit(lat, t, txt, (3, 3), pos, aspect, tread_rate=0.0)
+    out25 = dit(lat, t, txt, (3, 3), pos, aspect, tread_rate=0.25)
+    assert out0.shape == lat.shape and out25.shape == lat.shape
+    assert torch.isfinite(out0).all() and torch.isfinite(out25).all()
+    assert not dit.training
+
 
 

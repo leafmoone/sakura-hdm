@@ -333,7 +333,7 @@ class FlatCore(nn.Module):
         self.inv_base_depth = 1.0 / max(config.prev_tread_depth + config.post_tread_depth + config.depth * (base_enc + base_dec), 1)
 
     def forward(self, latent: torch.Tensor, t: torch.Tensor, text: torch.Tensor, lengths: tuple[int, ...],
-                pos_map: torch.Tensor, aspect: torch.Tensor) -> torch.Tensor:
+                pos_map: torch.Tensor, aspect: torch.Tensor, tread_rate: float | None = None) -> torch.Tensor:
         device_type = latent.device.type
         compute_dtype = torch.get_autocast_dtype(device_type) if torch.is_autocast_enabled(device_type) else latent.dtype
         img = self.in_patch(latent)
@@ -361,8 +361,9 @@ class FlatCore(nn.Module):
             packed = torch.cat(packed_parts, dim=-1)
             mods = expand_modulations(packed, layout.sample_ids, compute_dtype)
         x = self.prev_tread_trns(x, pos, layout, mods)
-        keep = n_img - int(n_img * self.tread_dropout)
-        if self.training and keep < n_img:
+        dropout = self.tread_dropout if tread_rate is None else tread_rate
+        keep = n_img - int(n_img * dropout)
+        if (self.training or tread_rate is not None) and keep < n_img:
             short = make_layout(keep, lengths, latent.device)
             selection = torch.rand((b, n_img), device=x.device).topk(keep, sorted=False).indices.sort(dim=1).values
             chosen = torch.empty_like(short.sample_ids)
@@ -407,8 +408,8 @@ class FlatXUDiT(nn.Module):
             param.requires_grad_(enabled or id(param) in inserted or (bool(inserted) and name.startswith('model.ctx_proj.')))
 
     def forward(self, latent: torch.Tensor, t: torch.Tensor, text: torch.Tensor, lengths: tuple[int, ...],
-                pos_map: torch.Tensor, aspect: torch.Tensor) -> torch.Tensor:
-        return self.model(latent, t, text, lengths, pos_map, aspect)
+                pos_map: torch.Tensor, aspect: torch.Tensor, tread_rate: float | None = None) -> torch.Tensor:
+        return self.model(latent, t, text, lengths, pos_map, aspect, tread_rate=tread_rate)
 
 
 @torch.no_grad()

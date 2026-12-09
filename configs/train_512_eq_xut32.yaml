@@ -53,7 +53,7 @@ caption:
 data:
   resolution: [512, 512]
   crop_alignment: 16
-  aspect_mode: log_target
+  aspect_mode: log_source
   num_workers: 12
   prefetch_factor: 3
   pin_memory: true
@@ -81,6 +81,9 @@ optim:
   micro_batch_size: 20
   grad_accum_steps: 13
   max_steps: 95000
+  lr_schedule: wsd
+  stable_lr_ratio: 0.80
+  decay_start_step: 80000
   freeze_base_steps: 500
   warmup_steps: 500
   min_lr_ratio: 0.01
@@ -105,8 +108,29 @@ runtime:
   save_every_steps: 100
   keep_last_checkpoints: 5
   sample_every_steps: 500
-  sample_count: 6
-  sample_steps: 24
-  sample_cfg: 3.0
+  sample_count: 8
+  sample_steps: 32
+  sample_cfg: 4.5
+  sample_tread_gamma: 0.25
+  sample_negative_prompt: "low quality, worst quality, text, signature, jpeg artifacts, bad anatomy, old, early, watermark, censored, blurry"
+  sample_seed_groups: [0, 1, 2, 3, 4, 5, 0, 0]
+  sample_cameras:
+    - {x_shift: 0.0, y_shift: 0.0, zoom: 1.0}
+    - {x_shift: 0.0, y_shift: 0.0, zoom: 1.0}
+    - {x_shift: 0.0, y_shift: 0.0, zoom: 1.0}
+    - {x_shift: 0.0, y_shift: 0.0, zoom: 1.0}
+    - {x_shift: 0.0, y_shift: 0.0, zoom: 1.0}
+    - {x_shift: 0.0, y_shift: 0.0, zoom: 1.0}
+    - {x_shift: 0.25, y_shift: -0.20, zoom: 1.33}
+    - {x_shift: 0.0, y_shift: 0.0, zoom: 1.0}
+  sample_prompts:
+    - "frieren, sousou no frieren, 1girl, solo, white hair, twintails, elf, pointy ears, green eyes, full body, white capelet, striped shirt, brown boots, open mouth, smile, holding staff, standing, flower field, blue sky, looking at viewer, polished, illustration, sfw, safe, year 2024"
+    - "hatsune miku, vocaloid, 1girl, solo, aqua hair, very long hair, twintails, aqua eyes, microphone, singing, concert stage, glowing lights, dynamic pose, polished, illustration, sfw, safe, year 2024"
+    - "wlop, 1girl, solo, silver hair, crown, ornate armor, white dress, dramatic lighting, glowing embers, dark castle background, painterly oil painting style, cinematic, masterpiece, sfw, safe, year 2024"
+    - "gotoh hitori, bocchi the rock!, 1girl, solo, pink hair, long hair, blue and yellow cube hair ornament, pink tracksuit, holding electric guitar, bedroom, anime style, expressive, sfw, safe, year 2024"
+    - "ask (askzy), rem (re:zero), re:zero, 1girl, solo, blue hair, hair over one eye, maid headdress, maid outfit, holding teacup, sunlit conservatory, flowers, delicate lighting, masterpiece, sfw, safe, year 2024"
+    - "A cinematic anime illustration of a young girl with silver hair holding a glowing paper lantern in a rainy cyberpunk alleyway at night, reflections on wet asphalt, neon kanji signs softly blurred in the distance, rich atmospheric lighting, detailed painterly rendering."
+    - "frieren, sousou no frieren, 1girl, solo, white hair, twintails, elf, pointy ears, green eyes, full body, white capelet, striped shirt, brown boots, open mouth, smile, holding staff, standing, flower field, blue sky, looking at viewer, polished, illustration, sfw, safe, year 2024"
+    - "frieren, sousou no frieren, 1girl, solo, white hair, twintails, elf, pointy ears, green eyes, full body, white capelet, striped shirt, red boots, closed mouth, smile, holding staff, standing, flower field, blue sky, looking at viewer, polished, illustration, sfw, safe, year 2024"
   swanlab_mode: online
   swanlab_project: mobile-sakurahdm

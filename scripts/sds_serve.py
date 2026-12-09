@@ -34,8 +34,11 @@ from sakuradatasetservice.service_protocol import (MAX_SERVICE_FRAME_BYTES, SERV
 
 SOURCES = {'artist_seven_sources': 1, 'character_seven_sources': 1,
            'artist_50_100_seven_sources': 2, 'character_50_100_seven_sources': 2}
-FULL_PASSES = 3
+FULL_PASSES = 2
 COOLDOWN_STRIDE = 4
+CYCLE_QUOTA_POWER = 0.5
+CYCLE_QUOTA_CAP = 32
+WEIGHTED_START_CYCLE = 2
 CACHE_MARKER = '.sakuradatasetservice-manifest.json'
 PARTIAL = re.compile(r'(.+\.tar)\.partial(?:\.assembling|\.range-[^/]+)?\Z')
 ACK_COMPACT_INTERVAL = 2000
@@ -239,20 +242,27 @@ def mix_groups(records: Mapping[str, ShardRecord], eligible: frozenset[str] | No
     return tuple((SOURCES[folder.split('/', 1)[0]], paths) for folder, paths in sorted(groups.items()))
 
 
-def _folder_deck(group: list[str], first: list[str], folder: str, seed: int, pass_index: int) -> list[str]:
-    if len(group) == 1:
+def _folder_deck(group: list[str], first: list[str], folder: str, seed: int, pass_index: int, sep: int = 1) -> list[str]:
+    n = len(group)
+    if n == 1:
         return group
     first_set = set(first)
     rest = [path for path in group if path not in first_set]
     random.Random(f'sds-rr-v2:{seed}:{folder}:0').shuffle(rest)
     deck = [*first, *rest]
+    window = min(n - 1, max(1, sep))
     for epoch in range(1, pass_index + 1):
-        prev_tail = deck[-1]
         rng = random.Random(f'sds-rr-v2:{seed}:{folder}:{epoch}')
-        head = rng.choice([path for path in group if path != prev_tail])
-        tail = [path for path in group if path != head]
+        head: list[str] = []
+        used: set[str] = set()
+        for j in range(window):
+            forbidden = used | set(deck[-(window - j):])
+            pick = rng.choice([path for path in group if path not in forbidden])
+            head.append(pick)
+            used.add(pick)
+        tail = [path for path in group if path not in used]
         rng.shuffle(tail)
-        deck = [head, *tail]
+        deck = [*head, *tail]
     return deck
 
 
@@ -260,16 +270,23 @@ def _folder_slice(group: list[str], first: list[str], folder: str, seed: int, st
     n = len(group)
     if n == 1:
         return [group[0]] * count
+    sep = max(1, count - 1)
     out: list[str] = []
     cached_ep = -1
     deck: list[str] = []
     for idx in range(start, start + count):
         ep, pos = divmod(idx, n)
         if ep != cached_ep:
-            deck = _folder_deck(group, first, folder, seed, ep)
+            deck = _folder_deck(group, first, folder, seed, ep, sep=sep)
             cached_ep = ep
         out.append(deck[pos])
     return out
+
+
+def _cycle_quota(quota: int, n: int, cycle: int) -> int:
+    if cycle < WEIGHTED_START_CYCLE:
+        return min(quota, n)
+    return min(n, CYCLE_QUOTA_CAP, max(quota, round(n ** CYCLE_QUOTA_POWER)))
 
 
 def cycle_paths(groups: tuple[tuple[int, list[str]], ...], seed: int, cycle: int, *,
@@ -285,21 +302,38 @@ def cycle_paths(groups: tuple[tuple[int, list[str]], ...], seed: int, cycle: int
     paths = []
     for (quota, group), first in zip(groups, first_picks):
         n = len(group)
-        k = min(quota, n)
+        k_base = min(quota, n)
+        k = _cycle_quota(quota, n, cycle)
         folder = PurePosixPath(group[0]).parent.as_posix()
-        warmup = (full_passes * n + k - 1) // k
+        # Cumulative shards already drawn in pre-weighted cycles (< WEIGHTED_START_CYCLE).
+        pre_cycles = min(cycle, WEIGHTED_START_CYCLE)
+        if cycle < WEIGHTED_START_CYCLE:
+            warmup = (full_passes * n + k_base - 1) // k_base
+            if cycle < warmup:
+                start = cycle * k_base
+            else:
+                rel = cycle - warmup
+                phase = int.from_bytes(hashlib.blake2b(f'{seed}:{folder}'.encode(), digest_size=8).digest(), 'little') % cooldown
+                if rel % cooldown != phase:
+                    continue
+                start = (warmup + rel // cooldown) * k_base
+            paths.extend(_folder_slice(group, first, folder, seed, start, k_base))
+            continue
+        drawn_pre = pre_cycles * k_base
+        rem_warmup = max(0, full_passes * n - drawn_pre)
+        warmup = WEIGHTED_START_CYCLE + (rem_warmup + k - 1) // k
         if cycle < warmup:
-            turn = cycle
+            start = drawn_pre + (cycle - WEIGHTED_START_CYCLE) * k
         else:
             rel = cycle - warmup
             phase = int.from_bytes(hashlib.blake2b(f'{seed}:{folder}'.encode(), digest_size=8).digest(), 'little') % cooldown
             if rel % cooldown != phase:
                 continue
-            turn = warmup + rel // cooldown
-        paths.extend(_folder_slice(group, first, folder, seed, turn * k, k))
+            start = drawn_pre + (warmup - WEIGHTED_START_CYCLE + rel // cooldown) * k
+        paths.extend(_folder_slice(group, first, folder, seed, start, k))
     if not paths and groups:
         (quota, group), first = groups[cycle % len(groups)], first_picks[cycle % len(groups)]
-        k = min(quota, len(group))
+        k = _cycle_quota(quota, len(group), cycle)
         folder = PurePosixPath(group[0]).parent.as_posix()
         paths.extend(_folder_slice(group, first, folder, seed, cycle * k, k))
     random.Random(f'sds-mix-v2:{seed}:{cycle}').shuffle(paths)

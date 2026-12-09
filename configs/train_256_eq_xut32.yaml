@@ -53,7 +53,7 @@ caption:
 data:
   resolution: [256, 256]
   crop_alignment: 16
-  aspect_mode: log_target
+  aspect_mode: log_source
   num_workers: 12
   prefetch_factor: 3
   pin_memory: true
