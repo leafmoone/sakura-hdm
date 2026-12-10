@@ -8,6 +8,7 @@ from pathlib import Path
 import random
 import tarfile
 import threading
+import time
 from typing import TYPE_CHECKING
 from unittest.mock import patch
 
@@ -1155,6 +1156,59 @@ def test_preview_sampling_config_and_eval_tread_override() -> None:
     assert out0.shape == lat.shape and out25.shape == lat.shape
     assert torch.isfinite(out0).all() and torch.isfinite(out25).all()
     assert not dit.training
+
+
+def test_sds_skips_persistently_unreachable_shard_and_rolls_cycle(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    pytest.importorskip('fcntl')
+    pytest.importorskip('sakuradatasetservice')
+    from sakuradatasetservice.cache import CacheQuota
+    from sakuradatasetservice.manifest import DatasetManifest, DatasetSourceIdentity, ShardRecord, write_dataset_manifest
+    from sakuradatasetservice.modelscope import DatasetTransientError, FetchedShard
+
+    from scripts import sds_serve as sds
+
+    clock = [100.0]
+    monkeypatch.setattr(sds, 'monotonic', lambda: clock[0])
+    dead_name = 'artist_seven_sources/artist/dead_%2B/1.tar'
+    good_name = 'artist_seven_sources/artist/good/1.tar'
+
+    class Provider:
+        def fetch_shard(self, manifest: 'DatasetManifest', record: 'ShardRecord', cache_root: Path,
+                        progress: 'DownloadProgress | None', cancelled: Callable[[], bool]) -> 'FetchedShard':
+            if record.path == dead_name:
+                raise DatasetTransientError('HTTP 404 permanently unreachable')
+            path = cache_root / record.path
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_bytes(b'x')
+            return FetchedShard(path, record.path, record.bytes, False)
+
+    manifest = DatasetManifest.from_shards(DatasetSourceIdentity(repo_id='test/mix', revision='main'),
+                                           (ShardRecord(path=dead_name, bytes=1), ShardRecord(path=good_name, bytes=1)))
+    records = {record.path: record for record in manifest.shards}
+    root = tmp_path / 'cache'
+    root.mkdir()
+    write_dataset_manifest(manifest, root / sds.CACHE_MARKER)
+    cache = sds.FastShardCache(root, manifest, records, Provider(), CacheQuota(20, 30), [])
+    service = sds.FastSupplyService(cache, tmp_path / 'queue.json', sds.SupplyLimits(1, 2, 1), 42, True, None)
+    service.start()
+    try:
+        # Advance simulated clock across bounded backoff retries so the dead shard is skipped instead of deadlocking rollover.
+        for _ in range(12):
+            with service.cond:
+                if dead_name in service.completed:
+                    break
+                clock[0] += 30.0
+                service.cond.notify_all()
+            time.sleep(0.05)
+        assert dead_name in service.completed
+        lease = service.lease(0, 2.0)
+        assert lease is not None and lease.record.path == good_name and lease.cycle_index == 0
+        service.acknowledge(lease.lease_id, lease.worker_id, lease.state_revision)
+        with service.cond:
+            assert service.cond.wait_for(lambda: service.cycle == 1, timeout=5)
+    finally:
+        service.close()
+
 
 
 

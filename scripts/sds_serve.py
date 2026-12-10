@@ -417,6 +417,7 @@ class FastSupplyService:
         self.cycle = self.remaining = self.next_count = self.revision = self.new_acks = 0
         self.cache_hits = self.downloads = self._auth_streak = 0
         self._path_auth_retries: dict[str, int] = {}
+        self._path_transient_retries: dict[str, int] = {}
         self.delayed: deque[tuple[float, int, str]] = deque()
         self.failure: Exception | None = None
         self.journal: TextIO | None = None
@@ -446,10 +447,29 @@ class FastSupplyService:
             cycle, _ = self.in_flight.pop(path)
             try:
                 local, hit = future.result()
-            except (DatasetTransientError, CancelledError):
+            except (DatasetTransientError, CancelledError) as error:
                 self.cache.unpin(path)
                 if not self.stop.is_set():
-                    self.delayed.append((monotonic() + 1.0, cycle, path))
+                    if isinstance(error, (CancelledError, CacheBusy)):
+                        self.delayed.append((monotonic() + 1.0, cycle, path))
+                    else:
+                        tries = self._path_transient_retries.get(path, 0) + 1
+                        self._path_transient_retries[path] = tries
+                        if tries <= 6:
+                            wait = min(16.0, float(2 ** (tries - 1)))
+                            self.delayed.append((monotonic() + wait, cycle, path))
+                        else:
+                            print(f'SDS skipping persistently unreachable shard after {tries} failures (cycle {cycle}): {path}: {error}', flush=True)
+                            self._path_transient_retries.pop(path, None)
+                            if cycle == self.cycle:
+                                if self.journal is not None:
+                                    self.journal.write(f'{cycle}\t{path}\n')
+                                    self.journal.flush()
+                                self.completed.add(path)
+                                self.remaining = max(0, self.remaining - 1)
+                                self.new_acks += 1
+                            else:
+                                self.next_count = max(0, self.next_count - 1)
             except DatasetAuthenticationError as error:
                 self.cache.unpin(path)
                 if not self.stop.is_set():
@@ -469,6 +489,7 @@ class FastSupplyService:
             else:
                 self._auth_streak = 0
                 self._path_auth_retries.pop(path, None)
+                self._path_transient_retries.pop(path, None)
                 self._put_ready(cycle, path, local, hit)
             self.cond.notify_all()
 
