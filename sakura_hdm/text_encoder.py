@@ -7,6 +7,28 @@ from torch.nn import functional as F
 
 from .config import ConnectorConfig, QwenConfig
 
+QWEN_IMAGE_SYSTEM_PREFIX = (
+    '<|im_start|>system\n'
+    'Describe the image by detailing the color, shape, size, texture, quantity, '
+    'text, spatial relationships of the objects and background:<|im_end|>\n'
+    '<|im_start|>user\n'
+)
+QWEN_IMAGE_MAIN_SUFFIX = '<|im_end|>\n<|im_start|>assistant\n'
+QWEN_IMAGE_PREFIX_TOKENS = 34
+QWEN_IMAGE_SUFFIX_TOKENS = 5
+
+
+def framing_token_ids(tokenizer: object, framing: str) -> tuple[tuple[int, ...], tuple[int, ...]]:
+    if framing == 'none':
+        return (), ()
+    if framing != 'qwen_image':
+        raise ValueError(f'Unsupported Qwen prompt framing: {framing}')
+    prefix = tuple(tokenizer.encode(QWEN_IMAGE_SYSTEM_PREFIX, add_special_tokens=False))  # type: ignore[attr-defined]
+    suffix = tuple(tokenizer.encode(QWEN_IMAGE_MAIN_SUFFIX, add_special_tokens=False))  # type: ignore[attr-defined]
+    if len(prefix) != QWEN_IMAGE_PREFIX_TOKENS or len(suffix) != QWEN_IMAGE_SUFFIX_TOKENS:
+        raise ValueError(f'Unexpected qwen_image framing token counts: prefix={len(prefix)} suffix={len(suffix)}')
+    return prefix, suffix
+
 
 def _install_dtk_kernels() -> None:
     from fla.modules.conv import causal_conv1d
@@ -63,8 +85,68 @@ class FrozenQwenTextEncoder(nn.Module):
         self.model = causal_lm.model
         del causal_lm
         self.indices = connector.layer_indices
+        self.prompt_framing = config.prompt_framing
+        if config.prompt_framing == 'qwen_image':
+            from transformers import AutoTokenizer
+
+            tokenizer = AutoTokenizer.from_pretrained(qwen_dir, local_files_only=True)
+            prefix_ids, suffix_ids = framing_token_ids(tokenizer, config.prompt_framing)
+            self.prefix_ids: tuple[int, ...] = prefix_ids
+            self.suffix_ids: tuple[int, ...] = suffix_ids
+        else:
+            self.prefix_ids = ()
+            self.suffix_ids = ()
         self.model.requires_grad_(False).to(device).eval()
         self.train(False)
+
+    def output_lengths(self, lengths: tuple[int, ...]) -> tuple[int, ...]:
+        suffix_len = len(getattr(self, 'suffix_ids', ()))
+        return tuple(length + suffix_len for length in lengths) if suffix_len else lengths
+
+    def _frame_inputs(self, input_ids: torch.Tensor, attention_mask: torch.Tensor | None,
+                      lengths: tuple[int, ...]) -> tuple[torch.Tensor, torch.Tensor | None, tuple[int, ...], torch.Tensor | None]:
+        prefix_ids = getattr(self, 'prefix_ids', ())
+        suffix_ids = getattr(self, 'suffix_ids', ())
+        prefix_len, suffix_len = len(prefix_ids), len(suffix_ids)
+        if not prefix_len and not suffix_len:
+            return input_ids, attention_mask, lengths, None
+        device = input_ids.device
+        prefix_t = torch.tensor(prefix_ids, dtype=torch.long, device=device)
+        suffix_t = torch.tensor(suffix_ids, dtype=torch.long, device=device)
+        if attention_mask is None:
+            flat_ids = input_ids.reshape(-1)
+            if flat_ids.shape != (sum(lengths),):
+                raise ValueError('Framed flat Qwen input IDs must match sum(lengths)')
+            body_chunks = flat_ids.split(lengths)
+            framed_chunks = [torch.cat((prefix_t, chunk, suffix_t)) for chunk in body_chunks]
+            framed_ids = torch.cat(framed_chunks)
+            framed_lengths = tuple(prefix_len + n + suffix_len for n in lengths)
+            kept: list[int] = []
+            offset = 0
+            for full_n in framed_lengths:
+                kept.extend(range(offset + prefix_len, offset + full_n))
+                offset += full_n
+            keep_idx = torch.tensor(kept, dtype=torch.long, device='cpu').to(device, non_blocking=True)
+            return framed_ids, None, framed_lengths, keep_idx
+        max_len = input_ids.shape[1]
+        if input_ids.shape != (len(lengths), max_len) or attention_mask.shape != input_ids.shape:
+            raise ValueError('Qwen expects matching right-padded IDs and attention mask')
+        framed_lengths = tuple(prefix_len + n + suffix_len for n in lengths)
+        width = max(framed_lengths)
+        dense = input_ids.new_zeros((len(lengths), width))
+        mask = torch.zeros((len(lengths), width), dtype=torch.bool, device=device)
+        kept_dense: list[int] = []
+        offset = 0
+        for row, n in enumerate(lengths):
+            full_n = prefix_len + n + suffix_len
+            dense[row, :prefix_len] = prefix_t
+            dense[row, prefix_len:prefix_len + n] = input_ids[row, :n]
+            dense[row, prefix_len + n:full_n] = suffix_t
+            mask[row, :full_n] = True
+            kept_dense.extend(range(offset + prefix_len, offset + full_n))
+            offset += full_n
+        keep_idx = torch.tensor(kept_dense, dtype=torch.long, device='cpu').to(device, non_blocking=True)
+        return dense, mask, framed_lengths, keep_idx
 
     def train(self, mode: bool = True) -> 'FrozenQwenTextEncoder':
         return super().train(False)
@@ -73,6 +155,7 @@ class FrozenQwenTextEncoder(nn.Module):
                 lengths: tuple[int, ...]) -> tuple[torch.Tensor, ...]:
         if not lengths or min(lengths) < 1:
             raise ValueError('Qwen requires positive caption lengths')
+        input_ids, attention_mask, lengths, keep_idx = self._frame_inputs(input_ids, attention_mask, lengths)
         device, max_len = input_ids.device, max(lengths)
         flat = attention_mask is None
         packed = self.use_varlen and flat and len(lengths) > 1
@@ -117,4 +200,6 @@ class FrozenQwenTextEncoder(nn.Module):
         finally:
             for handle in handles:
                 handle.remove()
+        if keep_idx is not None:
+            return tuple(captured[index].index_select(0, keep_idx).clone() for index in self.indices)
         return tuple(captured[index].clone() for index in self.indices)

@@ -5,7 +5,7 @@ paths:
   sds_socket: tmp/data-mix/state-24-workers/data.sock
   output_dir: runs/eq-xut32-512
 model:
-  qwen: {dtype: bfloat16, max_tokens: 512, use_fla: true, attn_implementation: flash_attention_2}
+  qwen: {dtype: bfloat16, max_tokens: 512, use_fla: true, attn_implementation: flash_attention_2, prompt_framing: qwen_image}
   connector:
     num_layers: 4
     layer_indices: [-4, -3, -2, -1]

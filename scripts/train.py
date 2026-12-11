@@ -199,11 +199,12 @@ def optimizer_update(run: Run, source: Iterator[PreparedMicroBatch], config: Tra
         if timed:
             events.append(marker())
         hidden = run.qwen(batch.input_ids, None, batch.lengths)
+        text_lengths = run.qwen.output_lengths(batch.lengths)
         t, noisy, target = flow_inputs(clean, config.flow.logit_mean, config.flow.logit_std)
         connector_done = torch.cuda.Event(enable_timing=True) if timed else None
         with run.ddp.no_sync() if i + 1 < accum else nullcontext():
             with torch.autocast('cuda', dtype=amp_dtype):
-                pred = run.ddp(hidden, noisy, t, batch.lengths, batch.pos_map, batch.aspect_ratio, connector_done)
+                pred = run.ddp(hidden, noisy, t, text_lengths, batch.pos_map, batch.aspect_ratio, connector_done)
             if connector_done is not None:
                 events.append(connector_done)
             loss = F.mse_loss(pred.float(), target.float()) / accum

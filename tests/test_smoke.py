@@ -1063,26 +1063,26 @@ def test_cycle_paths_round_robin_and_cooldown() -> None:
     assert cycle_paths(groups, 42, 0) == legacy_c0
 
     cycles = [cycle_paths(groups, 42, c) for c in range(15)]
-    # Pair folders (n=2): cycles 0..1 draw 1/cycle (round-robin pass 1), cycle 2 draws 1/cycle -> pass 2 covers both without repeat.
+    # Pair folders (n=2): cycles 0..1 draw 1/cycle (round-robin pass 1), cycle 2 draws round(2**0.75)=2 (full pass 2 in one cycle, then cooldown).
     for i in range(4):
         prefix = f'artist_seven_sources/artist/pair-{i}/'
         seq = [p for c in cycles for p in c if p.startswith(prefix)]
         assert len(set(seq[:2])) == 2 and len(set(seq[2:4])) == 2
-        assert all(a != b for a, b in zip(seq, seq[1:]))
+        assert all(len([p for p in c if p.startswith(prefix)]) == len({p for p in c if p.startswith(prefix)}) for c in cycles)
     # Trio folder (n=3): cycles 0..1 draw 1/cycle, cycle 2+ draws round(3**0.5)=2 unique TARs per cycle.
     trio_by_cycle = [[p for p in c if '/trio/' in p] for c in cycles]
     assert len(trio_by_cycle[0]) == 1 and len(trio_by_cycle[1]) == 1 and len(trio_by_cycle[2]) == 2
     assert all(len(items) == len(set(items)) for items in trio_by_cycle)
     trio_counts = Counter(p for items in trio_by_cycle for p in items)
     assert len(trio_counts) == 3 and max(trio_counts.values()) - min(trio_counts.values()) <= 1
-    # Popular folder (n=25): cycles 0..1 draw 1/cycle, cycles 2..11 draw round(25**0.5)=5 unique TARs/cycle (warmup=12 for 2 full passes), then cooldown.
+    # Popular folder (n=25): cycles 0..1 draw 1/cycle, cycles 2..6 draw round(25**0.75)=11 unique TARs/cycle (warmup=7 for 2 full passes), then cooldown.
     assert sum(1 for p in cycles[0] if '/popular/' in p) == 1
     assert sum(1 for p in cycles[1] if '/popular/' in p) == 1
-    for c in range(2, 12):
+    for c in range(2, 7):
         pop_c = [p for p in cycles[c] if '/popular/' in p]
-        assert len(pop_c) == 5 and len(set(pop_c)) == 5
-    pop_all = [p for c in cycles[:12] for p in c if '/popular/' in p]
-    assert len(set(pop_all)) == 25 and len(pop_all) == 52
+        assert len(pop_c) == 11 and len(set(pop_c)) == 11
+    pop_all = [p for c in cycles[:7] for p in c if '/popular/' in p]
+    assert len(set(pop_all)) == 25 and len(pop_all) == 57
     # Verify unique within every cycle across all folders (including crossing epoch boundaries when k >= 3).
     assert all(len(c) == len(set(c)) for c in cycles)
     # Singleton folders (n=1): active in cycles 0..FULL_PASSES-1, then reviewed once per COOLDOWN_STRIDE=4 cycles.
@@ -1208,6 +1208,48 @@ def test_sds_skips_persistently_unreachable_shard_and_rolls_cycle(tmp_path: Path
             assert service.cond.wait_for(lambda: service.cycle == 1, timeout=5)
     finally:
         service.close()
+
+
+def test_qwen_image_prompt_framing_slices_prefix_and_keeps_suffix() -> None:
+    class Spy(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.layers = torch.nn.ModuleList([torch.nn.Identity()])
+            self.calls = []
+
+        def forward(self, input_ids, **kwargs):
+            self.calls.append((input_ids.clone(), kwargs))
+            return self.layers[0](input_ids[..., None].float())
+
+    encoder = FrozenQwenTextEncoder.__new__(FrozenQwenTextEncoder)
+    torch.nn.Module.__init__(encoder)
+    spy = Spy()
+    encoder.model = spy
+    encoder.indices = (-1,)
+    encoder.use_varlen = True
+    encoder.prompt_framing = 'qwen_image'
+    encoder.prefix_ids = (900, 901, 902)
+    encoder.suffix_ids = (990, 991)
+
+    # Packed varlen: two bodies [10, 11] and [20] -> framed [900,901,902, 10,11, 990,991] + [900,901,902, 20, 990,991]
+    ids = torch.tensor([10, 11, 20], dtype=torch.long)
+    out, = encoder(ids, None, (2, 1))
+    assert encoder.output_lengths((2, 1)) == (4, 3)
+    assert out.squeeze(-1).tolist() == [10.0, 11.0, 990.0, 991.0, 20.0, 990.0, 991.0]
+    seen_ids, kwargs = spy.calls[-1]
+    assert seen_ids.squeeze(0).tolist() == [900, 901, 902, 10, 11, 990, 991, 900, 901, 902, 20, 990, 991]
+    assert kwargs['cu_seq_lens_q'].tolist() == [0, 7, 13] and kwargs['max_length_q'] == 7
+
+    # Single-sequence flat path
+    single, = encoder(torch.tensor([42], dtype=torch.long), None, (1,))
+    assert single.squeeze(-1).tolist() == [42.0, 990.0, 991.0]
+
+    # Padded dense path matches packed path exactly
+    dense = torch.tensor([[10, 11], [20, 0]], dtype=torch.long)
+    mask = torch.tensor([[True, True], [True, False]])
+    out_dense, = encoder(dense, mask, (2, 1))
+    torch.testing.assert_close(out_dense, out)
+
 
 
 

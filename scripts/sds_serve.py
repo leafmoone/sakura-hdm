@@ -33,11 +33,11 @@ from sakuradatasetservice.service_protocol import (MAX_SERVICE_FRAME_BYTES, SERV
     DataServiceProtocolError, DataServiceSessionIdentity, ShardLeaseDescriptor, canonical_json_bytes, parse_frame)
 
 SOURCES = {'artist_seven_sources': 1, 'character_seven_sources': 1,
-           'artist_50_100_seven_sources': 2, 'character_50_100_seven_sources': 2}
+           'artist_50_100_seven_sources': 1, 'character_50_100_seven_sources': 1}
 FULL_PASSES = 2
 COOLDOWN_STRIDE = 4
-CYCLE_QUOTA_POWER = 0.5
-CYCLE_QUOTA_CAP = 32
+CYCLE_QUOTA_POWER = 0.75
+CYCLE_QUOTA_CAP = 128
 WEIGHTED_START_CYCLE = 2
 CACHE_MARKER = '.sakuradatasetservice-manifest.json'
 PARTIAL = re.compile(r'(.+\.tar)\.partial(?:\.assembling|\.range-[^/]+)?\Z')
@@ -427,8 +427,11 @@ class FastSupplyService:
     def start(self) -> None:
         self.cycle, self.completed = load_queue(self.queue, (self.rotated, self.journal_path))
         paths = cycle_paths(self.groups, self.seed, self.cycle)
-        if not self.completed <= set(paths):
-            raise DataServiceError(f'Completed shards do not match selected cycle: {self.queue}')
+        path_set = set(paths)
+        if not self.completed <= path_set:
+            dropped = len(self.completed - path_set)
+            print(f'SDS pruning {dropped} completed shard(s) outside updated cycle {self.cycle} schedule', flush=True)
+            self.completed &= path_set
         self.pending.extend(p for p in paths if p not in self.completed)
         self.remaining = len(self.pending)
         write_queue(self.queue, self.cycle, self.completed)

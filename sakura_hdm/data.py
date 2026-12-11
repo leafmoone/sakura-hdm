@@ -269,7 +269,8 @@ def read_rows(path: Path, shard_name: str, cycle: int, config: TrainConfig, toke
                         continue
                     pixels, pos, aspect = shifted_crop(image, source_size, config.data.resolution, config.data.crop_alignment, rng.crop_seed)
             plan = caption.build_caption_plan(fields, probabilities, condition_mode='artist', seed=rng.caption_seed)
-            prompt, ids = render_prompt(plan, tokenizer, config.model.qwen.max_tokens)
+            suffix_reserve = 5 if config.model.qwen.prompt_framing == 'qwen_image' else 0
+            prompt, ids = render_prompt(plan, tokenizer, max(1, config.model.qwen.max_tokens - suffix_reserve))
         except (PipelineSampleRejected, PipelineSampleError, ImageMetadataError, ImageRejected,
                 OSError, SyntaxError, ValueError, TypeError, MemoryError, UnicodeDecodeError,
                 Image.DecompressionBombError, json.JSONDecodeError, struct.error, zlib.error):

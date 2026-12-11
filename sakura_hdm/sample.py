@@ -37,11 +37,14 @@ def save_preview(dit: nn.Module, connector: nn.Module, qwen: FrozenQwenTextEncod
     captions = [active_prompts[i % len(active_prompts)] for i in range(count)]
     tokenizer = load_tokenizer(root / config.paths.qwen_dir)
     pad = padding_id(tokenizer)
-    rows = [tokenize_prompt(p, tokenizer, config.model.qwen.max_tokens) for p in captions]
+    suffix_reserve = 5 if config.model.qwen.prompt_framing == 'qwen_image' else 0
+    token_limit = max(1, config.model.qwen.max_tokens - suffix_reserve)
+    rows = [tokenize_prompt(p, tokenizer, token_limit) for p in captions]
     neg_prompt = config.runtime.sample_negative_prompt.strip()
-    neg_row = tokenize_prompt(neg_prompt, tokenizer, config.model.qwen.max_tokens) if neg_prompt else (pad,)
+    neg_row = tokenize_prompt(neg_prompt, tokenizer, token_limit) if neg_prompt else (pad,)
     ids, lengths = pack_sequences([*rows, *([neg_row] * count)])
     hidden = qwen(ids.to(device), None, lengths)
+    lengths = qwen.output_lengths(lengths)
     target_h, target_w = config.data.resolution
     factor = config.model.vae.downsample_factor
     lat_h, lat_w = target_h // factor, target_w // factor

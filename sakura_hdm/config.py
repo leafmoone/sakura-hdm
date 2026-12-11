@@ -24,6 +24,7 @@ class QwenConfig:
     max_tokens: int
     use_fla: bool
     attn_implementation: str
+    prompt_framing: str = 'none'
 
 
 @dataclass(frozen=True)
@@ -262,6 +263,7 @@ def load_train_config(config_path: Path) -> TrainConfig:
     _check(r.precision in ('fp16', 'bf16'), "runtime.precision must be 'fp16' or 'bf16'")
     _check(m.qwen.dtype in ('float16', 'bfloat16') and m.vae.dtype == 'bfloat16', 'Expected FP16 or BF16 Qwen, and BF16 VAE')
     _check(m.qwen.attn_implementation in ('flash_attention_2', 'sdpa', 'eager') and 1 <= m.qwen.max_tokens <= 512, 'Invalid Qwen attention or token limit')
+    _check(m.qwen.prompt_framing in ('none', 'qwen_image'), "model.qwen.prompt_framing must be 'none' or 'qwen_image'")
     _check(c.num_layers == len(c.layer_indices) == len(set(c.layer_indices)) == 4 and all(-24 <= i < 0 for i in c.layer_indices), 'Connector requires four distinct negative Qwen layer indices')
     _check(c.input_dim == 2048 and c.output_dim == x.ctx_dim == 1024 and c.norm_eps > 0, 'Invalid connector dimensions or norm epsilon')
     _check(c.init_std is None or c.init_std > 0, 'Connector init_std must be positive')
