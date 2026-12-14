@@ -20,7 +20,7 @@ from safetensors.torch import load_file, save_file
 import torch
 
 from sakura_hdm.config import TrainConfig, load_train_config
-from sakura_hdm.data import arb_buckets, bucketed_crop, image_aspect, make_cropped_pos, pack_sequences, pad_sequences, read_rows, render_prompt, shifted_crop
+from sakura_hdm.data import apply_name_binding, arb_buckets, bucketed_crop, image_aspect, make_cropped_pos, pack_sequences, pad_sequences, read_rows, render_prompt, shifted_crop
 from sakura_hdm.text_encoder import FrozenQwenTextEncoder
 from sakura_hdm.optim import HybridCMuon, apply_qk_clip, clear_qk_logits, cmuon_chunks, ns4, set_cosine_lr
 from sakura_hdm.vae import EqSdxlVae
@@ -610,6 +610,43 @@ def test_plain_prompt_and_tag_boundaries() -> None:
         assert render_prompt(plan, TokenizerStub(), 50)[0] == 'painter, hero, series, sky, river\n\nblue sky'
         assert render_prompt(plan, TokenizerStub(), 5)[0] == 'painter, hero, series, sky, river'
         assert render_prompt(plan, TokenizerStub(), 2)[0] == 'painter, hero'
+
+
+def test_apply_name_binding_routes_and_preserves_nl() -> None:
+    pytest.importorskip('sakuramoon.data.caption')
+    from sakura_hdm.config import CaptionDropout, NlDropout
+    from sakuramoon.data.caption import CaptionFields, CaptionPlan, CaptionTag, NlCandidates, Tag, empty_caption_dropout_hits
+
+    fields = CaptionFields(
+        nsfw=(), character=(Tag('hero', 'hero'),), copyright=(),
+        general=(Tag('blue hair', 'blue_hair'), Tag('smile', 'smile'), Tag('outdoors', 'outdoors')),
+        artists=(Tag('painter', 'painter'),), candidate_tags=frozenset({'blue_hair'}),
+        nl=NlCandidates(None, None, None, None, None),
+    )
+    base_tags = (CaptionTag('artist', Tag('painter', 'painter')), CaptionTag('character', Tag('hero', 'hero')),
+                 CaptionTag('general', Tag('blue hair', 'blue_hair')))
+    nl_cfg = NlDropout(0.3, 0.3, 0.3, 0.3, 0.3)
+
+    # Active NL or all-condition-dropped plans are untouched.
+    plan_nl = CaptionPlan(base_tags, None, 'desc', 'nl2', False, empty_caption_dropout_hits())
+    drop_all = CaptionDropout(0.1, 0.1, 0.6, 0.7, nl_cfg, character_bind=1.0, artist_bind=1.0)
+    assert apply_name_binding(plan_nl, fields, drop_all, seed=7) is plan_nl
+
+    no_nl_hits = replace(empty_caption_dropout_hits(), nl_all=True)
+    plan_no_nl = CaptionPlan(base_tags, None, None, None, False, no_nl_hits)
+
+    # Pure character binding keeps only the character tag.
+    pure_char = apply_name_binding(plan_no_nl, fields, CaptionDropout(0.1, 0.1, 0.6, 0.7, nl_cfg, character_bind=1.0, bind_pure_ratio=1.0), seed=7)
+    assert [t.tag.text for t in pure_char.tags] == ['hero']
+
+    # Character + short non-candidate tags excludes candidate_tags ('blue_hair').
+    short_char = apply_name_binding(plan_no_nl, fields, CaptionDropout(0.1, 0.1, 0.6, 0.7, nl_cfg, character_bind=1.0, bind_pure_ratio=0.0, bind_short_tags=(2, 2)), seed=7)
+    assert short_char.tags[0].tag.text == 'hero'
+    assert {t.tag.text for t in short_char.tags[1:]} == {'smile', 'outdoors'}
+
+    # Pure artist binding keeps only the artist tag.
+    pure_art = apply_name_binding(plan_no_nl, fields, CaptionDropout(0.1, 0.1, 0.6, 0.7, nl_cfg, character_bind=0.0, artist_bind=1.0, bind_pure_ratio=1.0), seed=7)
+    assert [t.tag.text for t in pure_art.tags] == ['painter']
 
 
 @pytest.mark.parametrize('shape', [(256, 256), (512, 512), (256, 384)])

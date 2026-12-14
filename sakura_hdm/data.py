@@ -18,11 +18,11 @@ from PIL import Image
 import torch
 from torch.utils.data import DataLoader, IterableDataset, get_worker_info
 
-from .config import DataConfig, TrainConfig
+from .config import CaptionDropout, DataConfig, TrainConfig
 
 if TYPE_CHECKING:
     from sakuramoon.data.buckets import BucketAssignment, BucketShape, StageEdge
-    from sakuramoon.data.caption import CaptionPlan
+    from sakuramoon.data.caption import CaptionFields, CaptionPlan
 
 
 class Tokenizer(Protocol):
@@ -97,6 +97,51 @@ def pad_sequences(tokens: list[tuple[int, ...]], pad: int) -> tuple[torch.Tensor
     ids = torch.tensor([row + (pad,) * (width - len(row)) for row in tokens], dtype=torch.long)
     mask = torch.arange(width)[None, :] < torch.tensor(lengths)[:, None]
     return ids, mask, lengths
+
+
+def apply_name_binding(plan: CaptionPlan, fields: CaptionFields, dropout: CaptionDropout, seed: int) -> CaptionPlan:
+    """Optionally route a no-NL sample into a character- or artist-binding prompt without hardcoded tag lists."""
+    if not (dropout.character_bind > 0 or dropout.artist_bind > 0):
+        return plan
+    if plan.all_condition_dropped or not plan.dropout_hits.nl_all:
+        return plan
+    from sakuramoon.data.caption import CaptionTag, Tag, _seed, tag_match_key  # type: ignore[import-not-found]
+
+    def unique_tags(items: tuple[Tag, ...]) -> tuple[Tag, ...]:
+        seen: set[str] = set()
+        kept: list[Tag] = []
+        for tag in items:
+            key = tag_match_key(tag.text)
+            if key not in seen:
+                seen.add(key)
+                kept.append(tag)
+        return tuple(kept)
+
+    rng = random.Random(_seed(seed, 'name_bind:v1'))
+    chars = unique_tags(fields.character)
+    artists = unique_tags(fields.artists)
+    lo, hi = dropout.bind_short_tags
+
+    if dropout.character_bind > 0 and len(chars) == 1 and rng.random() < dropout.character_bind:
+        chosen_tags = [CaptionTag(source='character', tag=chars[0])]
+        if rng.random() >= dropout.bind_pure_ratio and fields.candidate_tags and hi > 0:
+            candidate_keys = frozenset(tag_match_key(item) for item in fields.candidate_tags)
+            pool = [tag for tag in unique_tags(fields.general) if tag_match_key(tag.canonical) not in candidate_keys]
+            if pool:
+                count = min(len(pool), rng.randint(lo, hi))
+                chosen_tags.extend(CaptionTag(source='general', tag=tag) for tag in rng.sample(pool, count))
+        return replace(plan, tags=tuple(chosen_tags), condition=None, nl_text=None, selected_nl=None)
+
+    if dropout.artist_bind > 0 and len(artists) == 1 and rng.random() < dropout.artist_bind:
+        chosen_tags = [CaptionTag(source='artist', tag=artists[0])]
+        if rng.random() >= dropout.bind_pure_ratio and hi > 0:
+            pool = list(unique_tags(fields.general))
+            if pool:
+                count = min(len(pool), rng.randint(lo, hi))
+                chosen_tags.extend(CaptionTag(source='general', tag=tag) for tag in rng.sample(pool, count))
+        return replace(plan, tags=tuple(chosen_tags), condition=None, nl_text=None, selected_nl=None)
+
+    return plan
 
 
 def render_prompt(plan: CaptionPlan, tokenizer: Tokenizer, limit: int) -> tuple[str, tuple[int, ...]]:
@@ -269,6 +314,7 @@ def read_rows(path: Path, shard_name: str, cycle: int, config: TrainConfig, toke
                         continue
                     pixels, pos, aspect = shifted_crop(image, source_size, config.data.resolution, config.data.crop_alignment, rng.crop_seed)
             plan = caption.build_caption_plan(fields, probabilities, condition_mode='artist', seed=rng.caption_seed)
+            plan = apply_name_binding(plan, fields, dropout, rng.caption_seed)
             suffix_reserve = 5 if config.model.qwen.prompt_framing == 'qwen_image' else 0
             prompt, ids = render_prompt(plan, tokenizer, max(1, config.model.qwen.max_tokens - suffix_reserve))
         except (PipelineSampleRejected, PipelineSampleError, ImageMetadataError, ImageRejected,

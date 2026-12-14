@@ -47,8 +47,12 @@ caption:
   dropout:
     all_condition: 0.10
     tag: 0.1
-    candidate_source: 0.3
-    nl_all: 0.0
+    candidate_source: 0.5
+    nl_all: 0.40
+    character_bind: 0.25
+    artist_bind: 0.15
+    bind_pure_ratio: 0.5
+    bind_short_tags: [2, 5]
     nl: {long_names: 0.3, long_no_names: 0.3, short_vibes: 0.3, nl2: 0.3, nl3: 0.3}
 data:
   resolution: [1024, 1024]

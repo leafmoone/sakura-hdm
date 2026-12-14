@@ -101,6 +101,10 @@ class CaptionDropout:
     candidate_source: float
     nl_all: float
     nl: NlDropout
+    character_bind: float = 0.0
+    artist_bind: float = 0.0
+    bind_pure_ratio: float = 0.5
+    bind_short_tags: tuple[int, int] = (2, 5)
 
 
 @dataclass(frozen=True)
@@ -298,7 +302,12 @@ def load_train_config(config_path: Path) -> TrainConfig:
     _check(d.num_workers >= 0 and min(d.prefetch_factor, d.length_sort_window_batches, d.shuffle_buffer, d.request_timeout_seconds) > 0, 'Invalid data workers, buffers, or timeout')
     _check(d.transparent_background.composite_color == 'white', 'Only white alpha compositing is supported')
     p = config.caption.dropout
-    _check(all(0 <= v <= 1 for v in (p.all_condition, p.tag, p.candidate_source, p.nl_all, *(getattr(p.nl, f.name) for f in fields(p.nl)))), 'Caption dropout probabilities must be in [0, 1]')
+    _check(all(0 <= v <= 1 for v in (p.all_condition, p.tag, p.candidate_source, p.nl_all,
+                                     p.character_bind, p.artist_bind, p.bind_pure_ratio,
+                                     *(getattr(p.nl, f.name) for f in fields(p.nl)))),
+           'Caption dropout probabilities must be in [0, 1]')
+    _check(len(p.bind_short_tags) == 2 and 0 <= p.bind_short_tags[0] <= p.bind_short_tags[1],
+           'caption.dropout.bind_short_tags must be a [min, max] pair with 0 <= min <= max')
     _check(config.flow.logit_std > 0, 'Flow logit standard deviation must be positive')
     _check(min(o.global_batch_size, o.micro_batch_size, o.grad_accum_steps, o.max_steps, o.eps, o.grad_clip) > 0, 'Batch sizes, max_steps, eps, and gradient clip must be positive')
     _check(0 <= o.warmup_steps <= o.max_steps and 0 <= o.min_lr_ratio <= 1 and o.weight_decay >= 0 and all(0 <= v < 1 for v in (*o.betas, o.cmuon_momentum)), 'Invalid optimizer/schedule hyperparameters')
